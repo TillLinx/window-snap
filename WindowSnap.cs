@@ -631,7 +631,7 @@ namespace WindowSnap
         {
             tray = new NotifyIcon();
             tray.Icon = MakeIcon();
-            tray.Text = "WindowSnap 双窗吸附联动";
+            tray.Text = "WindowSnap";
             ContextMenuStrip menu = new ContextMenuStrip();
             pauseItem = new ToolStripMenuItem("暂停联动");
             pauseItem.Click += delegate { TogglePause(); };

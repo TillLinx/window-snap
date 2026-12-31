@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
+using System.Drawing.Drawing2D;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -53,6 +54,22 @@ namespace WindowSnap
             public int dwFlags;
         }
 
+        [StructLayout(LayoutKind.Sequential)]
+        public struct SIZE
+        {
+            public int cx;
+            public int cy;
+        }
+
+        [StructLayout(LayoutKind.Sequential, Pack = 1)]
+        public struct BLENDFUNCTION
+        {
+            public byte BlendOp;
+            public byte BlendFlags;
+            public byte SourceConstantAlpha;
+            public byte AlphaFormat;
+        }
+
         public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
         public delegate void WinEventDelegate(IntPtr hWinEventHook, uint eventType, IntPtr hwnd, int idObject, int idChild, uint dwEventThread, uint dwmsEventTime);
 
@@ -83,6 +100,13 @@ namespace WindowSnap
         [DllImport("user32.dll", SetLastError = true)] public static extern IntPtr BeginDeferWindowPos(int nNumWindows);
         [DllImport("user32.dll", SetLastError = true)] public static extern IntPtr DeferWindowPos(IntPtr hWinPosInfo, IntPtr hWnd, IntPtr hWndInsertAfter, int x, int y, int cx, int cy, uint uFlags);
         [DllImport("user32.dll", SetLastError = true)] public static extern bool EndDeferWindowPos(IntPtr hWinPosInfo);
+        [DllImport("user32.dll")] public static extern IntPtr GetDC(IntPtr hWnd);
+        [DllImport("user32.dll")] public static extern int ReleaseDC(IntPtr hWnd, IntPtr hDC);
+        [DllImport("user32.dll", SetLastError = true)] public static extern bool UpdateLayeredWindow(IntPtr hwnd, IntPtr hdcDst, ref POINT pptDst, ref SIZE psize, IntPtr hdcSrc, ref POINT pptSrc, int crKey, ref BLENDFUNCTION pblend, int dwFlags);
+        [DllImport("gdi32.dll")] public static extern IntPtr CreateCompatibleDC(IntPtr hdc);
+        [DllImport("gdi32.dll")] public static extern IntPtr SelectObject(IntPtr hdc, IntPtr hgdiobj);
+        [DllImport("gdi32.dll")] public static extern bool DeleteObject(IntPtr hObject);
+        [DllImport("gdi32.dll")] public static extern bool DeleteDC(IntPtr hdc);
     }
 
     internal sealed class SmoothFollower
@@ -425,9 +449,16 @@ namespace WindowSnap
         private readonly System.Windows.Forms.Timer fadeTimer;
         private DateTime fadeStart;
         private const double FadeMs = 90.0;
-        private const double TargetOpacity = 0.9;
-        private const double StartOpacity = 0.12;
-        private const int BorderThickness = 4;
+        private const int StartAlpha = 30;
+        private const int TargetAlpha = 255;
+        private const int BorderInset = 3;
+        private const float BorderRadius = 6f;
+        private IntPtr memDc = IntPtr.Zero;
+        private IntPtr hBitmap = IntPtr.Zero;
+        private IntPtr oldBitmap = IntPtr.Zero;
+        private int surfaceW, surfaceH;
+        private int originX, originY;
+        private int lastAlpha = TargetAlpha;
 
         protected override bool ShowWithoutActivation { get { return true; } }
 
@@ -439,6 +470,7 @@ namespace WindowSnap
                 cp.ExStyle |= 0x08000000; // WS_EX_NOACTIVATE
                 cp.ExStyle |= 0x00000080; // WS_EX_TOOLWINDOW
                 cp.ExStyle |= 0x00000020; // WS_EX_TRANSPARENT (click-through)
+                cp.ExStyle |= 0x00080000; // WS_EX_LAYERED (per-pixel alpha via UpdateLayeredWindow)
                 return cp;
             }
         }
@@ -449,43 +481,92 @@ namespace WindowSnap
             ShowInTaskbar = false;
             TopMost = true;
             StartPosition = FormStartPosition.Manual;
-            Opacity = TargetOpacity;
-            BackColor = Color.White;
             AutoScaleMode = AutoScaleMode.None;
-            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer, true);
+            SetStyle(ControlStyles.UserPaint | ControlStyles.Opaque | ControlStyles.AllPaintingInWmPaint, true);
             fadeTimer = new System.Windows.Forms.Timer();
             fadeTimer.Interval = 16;
             fadeTimer.Tick += OnFade;
         }
 
-        protected override void OnPaint(PaintEventArgs e)
+        protected override void OnPaint(PaintEventArgs e) { }
+        protected override void OnPaintBackground(PaintEventArgs e) { }
+
+        private static GraphicsPath RoundRect(RectangleF r, float rad)
         {
-            Graphics g = e.Graphics;
-            int w = ClientSize.Width, h = ClientSize.Height;
-            g.Clear(Color.White);
-            // 1 px dark keyline on both sides of a 2 px white highlight: visible on light and dark windows
-            using (SolidBrush dark = new SolidBrush(Color.FromArgb(0x18, 0x1a, 0x1d)))
-            {
-                g.FillRectangle(dark, 0, 0, w, 1);
-                g.FillRectangle(dark, 0, h - 1, w, 1);
-                g.FillRectangle(dark, 0, 0, 1, h);
-                g.FillRectangle(dark, w - 1, 0, 1, h);
-                g.FillRectangle(dark, 3, 3, w - 6, 1);
-                g.FillRectangle(dark, 3, h - 4, w - 6, 1);
-                g.FillRectangle(dark, 3, 3, 1, h - 6);
-                g.FillRectangle(dark, w - 4, 3, 1, h - 6);
-            }
+            GraphicsPath p = new GraphicsPath();
+            float d = rad * 2f;
+            if (d > r.Width) d = r.Width;
+            if (d > r.Height) d = r.Height;
+            if (d <= 0) { p.AddRectangle(r); return p; }
+            p.AddArc(r.X, r.Y, d, d, 180, 90);
+            p.AddArc(r.Right - d, r.Y, d, d, 270, 90);
+            p.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90);
+            p.AddArc(r.X, r.Bottom - d, d, d, 90, 90);
+            p.CloseFigure();
+            return p;
         }
 
-        private void SetRing(int w, int h)
+        private void BuildSurface(int w, int h)
         {
-            Region old = Region;
-            Region ring = new Region(new Rectangle(0, 0, w, h));
-            int t = BorderThickness;
-            if (w > t * 2 && h > t * 2)
-                ring.Exclude(new Rectangle(t, t, w - t * 2, h - t * 2));
-            Region = ring;
-            if (old != null) old.Dispose();
+            using (Bitmap bmp = new Bitmap(w, h, System.Drawing.Imaging.PixelFormat.Format32bppArgb))
+            {
+                using (Graphics g = Graphics.FromImage(bmp))
+                {
+                    g.Clear(Color.Transparent);
+                    g.SmoothingMode = SmoothingMode.AntiAlias;
+                    using (GraphicsPath path = RoundRect(new RectangleF(BorderInset, BorderInset, w - BorderInset * 2, h - BorderInset * 2), BorderRadius))
+                    {
+                        // soft dark halo so the translucent white stroke stays visible on light windows
+                        using (Pen halo = new Pen(Color.FromArgb(80, 0, 0, 0), 4.5f))
+                            g.DrawPath(halo, path);
+                        using (Pen white = new Pen(Color.FromArgb(205, 255, 255, 255), 2f))
+                            g.DrawPath(white, path);
+                    }
+                }
+                hBitmap = bmp.GetHbitmap(Color.FromArgb(0));
+            }
+            memDc = Native.CreateCompatibleDC(IntPtr.Zero);
+            oldBitmap = Native.SelectObject(memDc, hBitmap);
+        }
+
+        private void ReleaseSurface()
+        {
+            if (memDc != IntPtr.Zero)
+            {
+                if (oldBitmap != IntPtr.Zero) Native.SelectObject(memDc, oldBitmap);
+                Native.DeleteDC(memDc);
+                memDc = IntPtr.Zero;
+            }
+            oldBitmap = IntPtr.Zero;
+            if (hBitmap != IntPtr.Zero)
+            {
+                Native.DeleteObject(hBitmap);
+                hBitmap = IntPtr.Zero;
+            }
+            surfaceW = 0;
+            surfaceH = 0;
+        }
+
+        private void Present(int alpha)
+        {
+            if (memDc == IntPtr.Zero) return;
+            IntPtr hdc = Native.GetDC(IntPtr.Zero);
+            Native.SIZE size;
+            size.cx = surfaceW;
+            size.cy = surfaceH;
+            POINT dst;
+            dst.X = originX;
+            dst.Y = originY;
+            POINT src;
+            src.X = 0;
+            src.Y = 0;
+            Native.BLENDFUNCTION blend;
+            blend.BlendOp = 0;
+            blend.BlendFlags = 0;
+            blend.SourceConstantAlpha = (byte)alpha;
+            blend.AlphaFormat = 1;
+            Native.UpdateLayeredWindow(Handle, hdc, ref dst, ref size, memDc, ref src, 0, ref blend, 2);
+            Native.ReleaseDC(IntPtr.Zero, hdc);
         }
 
         private void OnFade(object sender, EventArgs e)
@@ -493,32 +574,45 @@ namespace WindowSnap
             double t = (DateTime.UtcNow - fadeStart).TotalMilliseconds / FadeMs;
             if (t >= 1.0)
             {
-                Opacity = TargetOpacity;
+                lastAlpha = TargetAlpha;
+                Present(lastAlpha);
                 fadeTimer.Stop();
                 return;
             }
             if (t < 0) t = 0;
             double ease = 1.0 - (1.0 - t) * (1.0 - t);
-            Opacity = StartOpacity + (TargetOpacity - StartOpacity) * ease;
+            lastAlpha = (int)Math.Round(StartAlpha + (TargetAlpha - StartAlpha) * ease);
+            Present(lastAlpha);
         }
 
         public void ShowHint(RECT targetRect)
         {
             if (targetRect.Width <= 0 || targetRect.Height <= 0) { HidePreview(); return; }
-            Rectangle want = new Rectangle(targetRect.Left, targetRect.Top, targetRect.Width, targetRect.Height);
-            if (Bounds != want || Region == null)
+            int x = targetRect.Left, y = targetRect.Top, w = targetRect.Width, h = targetRect.Height;
+            originX = x;
+            originY = y;
+            if (w != surfaceW || h != surfaceH || memDc == IntPtr.Zero)
             {
-                Bounds = want;
-                SetRing(want.Width, want.Height);
+                ReleaseSurface();
+                BuildSurface(w, h);
+                surfaceW = w;
+                surfaceH = h;
             }
+            Rectangle want = new Rectangle(x, y, w, h);
+            if (Bounds != want) Bounds = want;
             if (!Visible)
             {
-                Opacity = StartOpacity;
+                lastAlpha = StartAlpha;
                 Show();
                 // stay above other topmost windows (e.g. always-on-top charts/tools)
                 Native.SetWindowPos(Handle, new IntPtr(-1), 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010);
+                Present(lastAlpha);
                 fadeStart = DateTime.UtcNow;
                 if (!fadeTimer.Enabled) fadeTimer.Start();
+            }
+            else
+            {
+                Present(lastAlpha);
             }
         }
 
@@ -526,6 +620,14 @@ namespace WindowSnap
         {
             if (fadeTimer.Enabled) fadeTimer.Stop();
             if (Visible) Hide();
+            ReleaseSurface();
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            ReleaseSurface();
+            if (disposing && fadeTimer != null) fadeTimer.Dispose();
+            base.Dispose(disposing);
         }
     }
 

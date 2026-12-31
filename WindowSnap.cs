@@ -548,6 +548,7 @@ namespace WindowSnap
         private IntPtr dragHwnd = IntPtr.Zero;
         private uint dragPid;
         private RECT dragStartRect;
+        private int dragStartVisW;
         private bool dragStartedMax;
         private bool dragActive;
         private bool dragResized;
@@ -563,6 +564,7 @@ namespace WindowSnap
         private IntPtr finHwnd = IntPtr.Zero;
         private uint finPid;
         private RECT finStartRect;
+        private int finStartVisW;
         private bool finStartedMax;
 
         private sealed class SchedTask
@@ -849,6 +851,7 @@ namespace WindowSnap
             dragPid = pid;
             dragStartRect = r;
             RECT vr = GetVisualRect(h);
+            dragStartVisW = vr.Width;
             RECT work = WorkArea(h);
             dragStartedMax = Native.IsZoomed(h) || CoversRatio(vr, work) >= 0.90;
             dragActive = true;
@@ -881,6 +884,7 @@ namespace WindowSnap
                 finHwnd = dragHwnd;
                 finPid = dragPid;
                 finStartRect = dragStartRect;
+                finStartVisW = dragStartVisW;
                 finStartedMax = dragStartedMax;
                 Log("end hwnd=0x" + h.ToString("X") + " moved=" + dragMoved + " resized=" + dragResized);
                 dragHwnd = IntPtr.Zero;
@@ -970,6 +974,12 @@ namespace WindowSnap
         {
             RECT a = GetVisualRect(p.A);
             RECT b = GetVisualRect(p.B);
+            if (RectNear(a, p.RectA, ValidTolerance) && RectNear(b, p.RectB, ValidTolerance))
+            {
+                p.BusyUntil = DateTime.UtcNow.AddMilliseconds(300);
+                Log("cancel: pair geometry kept");
+                return;
+            }
             bool aLeft, bLeft;
             bool ah = IsHalf(a, p.Union, out aLeft);
             bool bh = IsHalf(b, p.Union, out bLeft);
@@ -994,7 +1004,19 @@ namespace WindowSnap
             if (cand == IntPtr.Zero) return;
             RECT work = WorkArea(cand);
             Log("drop snap: cand=0x" + cand.ToString("X") + " draggedLeft=" + draggedLeft);
-            SnapTwo(h, r, cand, cr, work, draggedLeft);
+            SnapTwo(h, r, cand, cr, work, draggedLeft, FinalDraggedWidth(r));
+        }
+
+        private int PreviewDraggedWidth(RECT current)
+        {
+            if (!dragStartedMax && dragStartVisW > 0) return dragStartVisW;
+            return current.Width;
+        }
+
+        private int FinalDraggedWidth(RECT current)
+        {
+            if (!finStartedMax && finStartVisW > 0) return finStartVisW;
+            return current.Width;
         }
 
         private IntPtr TopEligibleBelow(IntPtr dragged, int px, int py)
@@ -1130,11 +1152,12 @@ namespace WindowSnap
             }
             if (fullCand == IntPtr.Zero) return;
             Log("assist: fullscreen partner 0x" + fullCand.ToString("X"));
-            SnapTwo(h, r, fullCand, fullRect, work, draggedIsLeft);
+            SnapTwo(h, r, fullCand, fullRect, work, draggedIsLeft, FinalDraggedWidth(r));
         }
 
-        private void SnapTwo(IntPtr h1, RECT r1, IntPtr h2, RECT r2, RECT work, bool firstLeft)
+        private void SnapTwo(IntPtr h1, RECT r1, IntPtr h2, RECT r2, RECT work, bool firstLeft, int draggedWidth)
         {
+            bool targetFull = IsFullOrMax(h2, r2);
             Dissolve("resnap");
             bool restored = false;
             if (Native.IsZoomed(h1)) { Native.ShowWindow(h1, Native.SW_RESTORE); restored = true; }
@@ -1144,15 +1167,16 @@ namespace WindowSnap
             uint pidL, pidR;
             Native.GetWindowThreadProcessId(leftH, out pidL);
             Native.GetWindowThreadProcessId(rightH, out pidR);
-            RECT lr = LeftHalf(work);
-            RECT rr = RightHalf(work);
+            RECT lr, rr;
+            PairLayout(work, firstLeft, targetFull, r2.Width, draggedWidth, out lr, out rr);
             PairInfo np = new PairInfo();
             np.A = leftH; np.B = rightH; np.PidA = pidL; np.PidB = pidR;
             np.Union = work; np.RectA = lr; np.RectB = rr;
             np.BusyUntil = DateTime.UtcNow.AddMilliseconds(2800);
             pair = np;
             UpdatePollTimer();
-            Log("snapTwo: left=0x" + leftH.ToString("X") + " right=0x" + rightH.ToString("X") + " union=" + Fmt(work));
+            Log("snapTwo: left=0x" + leftH.ToString("X") + " right=0x" + rightH.ToString("X") + " union=" + Fmt(work)
+                + " targetFull=" + targetFull + " draggedW=" + draggedWidth + " targetW=" + r2.Width);
             if (restored)
             {
                 Schedule(120, delegate
@@ -1531,7 +1555,10 @@ namespace WindowSnap
             IntPtr cand = FindDropCandidate(h, r, out cr, out draggedLeft);
             if (cand == IntPtr.Zero) { preview.HidePreview(); return; }
             RECT work = WorkArea(cand);
-            preview.ShowRect(draggedLeft ? LeftHalf(work) : RightHalf(work));
+            bool targetFull = IsFullOrMax(cand, cr);
+            RECT lr, rr;
+            PairLayout(work, draggedLeft, targetFull, cr.Width, PreviewDraggedWidth(r), out lr, out rr);
+            preview.ShowRect(draggedLeft ? lr : rr);
         }
 
         // ---------- window helpers ----------
@@ -1738,6 +1765,26 @@ namespace WindowSnap
             RECT q4 = new RECT(midX, midY, work.Right, work.Bottom);
             return RectNear(r, q1, HalfTolerance) || RectNear(r, q2, HalfTolerance)
                 || RectNear(r, q3, HalfTolerance) || RectNear(r, q4, HalfTolerance);
+        }
+
+        private static void SplitWork(RECT work, int leftWidth, out RECT leftRect, out RECT rightRect)
+        {
+            if (leftWidth < MinPartnerSize) leftWidth = MinPartnerSize;
+            int maxLeft = work.Width - MinPartnerSize;
+            if (leftWidth > maxLeft) leftWidth = maxLeft;
+            int mid = work.Left + leftWidth;
+            leftRect = new RECT(work.Left, work.Top, mid, work.Bottom);
+            rightRect = new RECT(mid, work.Top, work.Right, work.Bottom);
+        }
+
+        // targetFull: target is fullscreen/maximized -> keep the dragged window's width,
+        // target fills the rest; otherwise keep the target window's width, dragged fills the rest.
+        private static void PairLayout(RECT work, bool draggedLeft, bool targetFull, int targetWidth, int draggedWidth, out RECT leftRect, out RECT rightRect)
+        {
+            int leftWidth;
+            if (targetFull) leftWidth = draggedLeft ? draggedWidth : work.Width - draggedWidth;
+            else leftWidth = draggedLeft ? work.Width - targetWidth : targetWidth;
+            SplitWork(work, leftWidth, out leftRect, out rightRect);
         }
 
         private bool MoveWindowTo(IntPtr h, RECT r)

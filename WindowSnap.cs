@@ -425,13 +425,9 @@ namespace WindowSnap
         private readonly System.Windows.Forms.Timer fadeTimer;
         private DateTime fadeStart;
         private const double FadeMs = 90.0;
-        private const double TargetOpacity = 0.94;
-        private const double StartOpacity = 0.2;
-        private const int HintW = 120;
-        private const int HintH = 32;
-        private int draggedWidth;
-        private int totalWidth;
-        private bool draggedLeft;
+        private const double TargetOpacity = 0.9;
+        private const double StartOpacity = 0.12;
+        private const int BorderThickness = 4;
 
         protected override bool ShowWithoutActivation { get { return true; } }
 
@@ -454,9 +450,8 @@ namespace WindowSnap
             TopMost = true;
             StartPosition = FormStartPosition.Manual;
             Opacity = TargetOpacity;
-            BackColor = Color.FromArgb(0x1c, 0x21, 0x28);
+            BackColor = Color.White;
             AutoScaleMode = AutoScaleMode.None;
-            ClientSize = new Size(HintW, HintH);
             SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer, true);
             fadeTimer = new System.Windows.Forms.Timer();
             fadeTimer.Interval = 16;
@@ -467,26 +462,30 @@ namespace WindowSnap
         {
             Graphics g = e.Graphics;
             int w = ClientSize.Width, h = ClientSize.Height;
-            using (SolidBrush bg = new SolidBrush(Color.FromArgb(0x1c, 0x21, 0x28)))
-                g.FillRectangle(bg, 0, 0, w, h);
-            using (Pen border = new Pen(Color.FromArgb(0x2f, 0x35, 0x3d), 1f))
-                g.DrawRectangle(border, 0, 0, w - 1, h - 1);
-            // mini split diagram: filled blue = dragged window, outline = the other side
-            int x = 12, y = 9, barW = w - 24, barH = 14, gap = 2;
-            int usable = barW - gap;
-            double ratio = totalWidth > 0 ? (double)draggedWidth / totalWidth : 0.5;
-            int dw = (int)Math.Round(usable * ratio);
-            if (dw < 10) dw = 10;
-            if (dw > usable - 10) dw = usable - 10;
-            if (usable < 20) dw = usable / 2;
-            int otherW = usable - dw;
-            int rx, ox;
-            if (draggedLeft) { rx = x; ox = x + dw + gap; }
-            else { ox = x; rx = x + otherW + gap; }
-            using (SolidBrush accent = new SolidBrush(Color.FromArgb(0x58, 0xa6, 0xff)))
-                g.FillRectangle(accent, rx, y, dw, barH);
-            using (Pen otherPen = new Pen(Color.FromArgb(0x6b, 0x72, 0x80), 1f))
-                g.DrawRectangle(otherPen, ox, y, otherW - 1, barH - 1);
+            g.Clear(Color.White);
+            // 1 px dark keyline on both sides of a 2 px white highlight: visible on light and dark windows
+            using (SolidBrush dark = new SolidBrush(Color.FromArgb(0x18, 0x1a, 0x1d)))
+            {
+                g.FillRectangle(dark, 0, 0, w, 1);
+                g.FillRectangle(dark, 0, h - 1, w, 1);
+                g.FillRectangle(dark, 0, 0, 1, h);
+                g.FillRectangle(dark, w - 1, 0, 1, h);
+                g.FillRectangle(dark, 3, 3, w - 6, 1);
+                g.FillRectangle(dark, 3, h - 4, w - 6, 1);
+                g.FillRectangle(dark, 3, 3, 1, h - 6);
+                g.FillRectangle(dark, w - 4, 3, 1, h - 6);
+            }
+        }
+
+        private void SetRing(int w, int h)
+        {
+            Region old = Region;
+            Region ring = new Region(new Rectangle(0, 0, w, h));
+            int t = BorderThickness;
+            if (w > t * 2 && h > t * 2)
+                ring.Exclude(new Rectangle(t, t, w - t * 2, h - t * 2));
+            Region = ring;
+            if (old != null) old.Dispose();
         }
 
         private void OnFade(object sender, EventArgs e)
@@ -503,27 +502,15 @@ namespace WindowSnap
             Opacity = StartOpacity + (TargetOpacity - StartOpacity) * ease;
         }
 
-        public void ShowHint(RECT targetRect, RECT work)
+        public void ShowHint(RECT targetRect)
         {
-            if (targetRect.Width <= 0 || targetRect.Height <= 0 || work.Width <= 0) { HidePreview(); return; }
-            int x = targetRect.Left + (targetRect.Width - HintW) / 2;
-            int minX = work.Left + 8;
-            int maxX = work.Right - HintW - 8;
-            if (maxX < minX) maxX = minX = work.Left;
-            if (x < minX) x = minX;
-            if (x > maxX) x = maxX;
-            int y = work.Top + 16;
-            int dw = targetRect.Width;
-            bool left = targetRect.Left + targetRect.Width / 2 < work.Left + work.Width / 2;
-            if (totalWidth != work.Width || draggedWidth != dw || draggedLeft != left)
+            if (targetRect.Width <= 0 || targetRect.Height <= 0) { HidePreview(); return; }
+            Rectangle want = new Rectangle(targetRect.Left, targetRect.Top, targetRect.Width, targetRect.Height);
+            if (Bounds != want || Region == null)
             {
-                totalWidth = work.Width;
-                draggedWidth = dw;
-                draggedLeft = left;
-                Invalidate();
+                Bounds = want;
+                SetRing(want.Width, want.Height);
             }
-            Rectangle want = new Rectangle(x, y, HintW, HintH);
-            if (Bounds != want) Bounds = want;
             if (!Visible)
             {
                 Opacity = StartOpacity;
@@ -1610,7 +1597,7 @@ namespace WindowSnap
             bool targetFull = IsFullOrMax(cand, cr);
             RECT lr, rr;
             PairLayout(work, draggedLeft, targetFull, cr.Width, PreviewDraggedWidth(r), out lr, out rr);
-            preview.ShowHint(draggedLeft ? lr : rr, work);
+            preview.ShowHint(draggedLeft ? lr : rr);
         }
 
         // ---------- window helpers ----------

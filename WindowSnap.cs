@@ -508,6 +508,7 @@ namespace WindowSnap
         private const int MinPartnerSize = 120;
         private const int HalfTolerance = 4;
         private const int ValidTolerance = 4;
+        private const int BorderTol = 16;
         private const long MinCandidateArea = 40000;
         private const uint SWP_FLAGS = Native.SWP_NOZORDER | Native.SWP_NOACTIVATE;
 
@@ -553,6 +554,8 @@ namespace WindowSnap
         private bool dragMoved;
         private DateTime lastLocTime = DateTime.MinValue;
         private DateTime lastPreviewCalc = DateTime.MinValue;
+        private bool previewPending;
+        private int previewGen;
 
         // pending finalize state
         private bool finActive;
@@ -854,6 +857,8 @@ namespace WindowSnap
             lastLocTime = DateTime.UtcNow;
             lastPvX = int.MinValue;
             lastPvY = int.MinValue;
+            previewGen++;
+            previewPending = false;
             EnsureLocHook();
             UpdatePollTimer();
             Log("start hwnd=0x" + h.ToString("X") + " rect=" + Fmt(vr) + " max=" + dragStartedMax);
@@ -867,6 +872,8 @@ namespace WindowSnap
                 if (h != dragHwnd) return;
                 dragActive = false;
                 RemoveLocHook();
+                previewGen++;
+                previewPending = false;
                 preview.HidePreview();
                 finGen++;
                 int gen = finGen;
@@ -982,10 +989,10 @@ namespace WindowSnap
         private void TryDropSnap(IntPtr h, RECT r)
         {
             RECT cr;
-            IntPtr cand = FindDropCandidate(h, r, out cr);
+            bool draggedLeft;
+            IntPtr cand = FindDropCandidate(h, r, out cr, out draggedLeft);
             if (cand == IntPtr.Zero) return;
             RECT work = WorkArea(cand);
-            bool draggedLeft = CenterX(r) < CenterX(work);
             Log("drop snap: cand=0x" + cand.ToString("X") + " draggedLeft=" + draggedLeft);
             SnapTwo(h, r, cand, cr, work, draggedLeft);
         }
@@ -1006,59 +1013,79 @@ namespace WindowSnap
             return found;
         }
 
-        private IntPtr FindDropCandidate(IntPtr dragged, RECT dr, out RECT candRectOut)
+        // Border-based drop snap: the dragged window's left/right border must meet the
+        // candidate's border. A full/maximized candidate (spans the work area) qualifies only
+        // when the dragged border aligns with its screen-side border; a normal candidate
+        // qualifies only when the two borders touch (dragged window beside it). Area overlap
+        // alone never triggers, so moving a window across a fullscreen window does not snap.
+        private IntPtr FindDropCandidate(IntPtr dragged, RECT dr, out RECT candRectOut, out bool draggedLeftOut)
         {
             IntPtr best = IntPtr.Zero;
             RECT bestRect = new RECT();
-            long bestOverlap = 0;
-            POINT pt;
-            Native.GetCursorPos(out pt);
+            bool bestLeft = false;
+            int bestDist = int.MaxValue;
             long areaD = AreaOf(dr);
-            if (areaD < MinCandidateArea) { candRectOut = bestRect; return IntPtr.Zero; }
+            if (areaD < MinCandidateArea) { candRectOut = bestRect; draggedLeftOut = false; return IntPtr.Zero; }
+            RECT work = WorkArea(dragged);
+            IntPtr mon = Native.MonitorFromWindow(dragged, Native.MONITOR_DEFAULTTONEAREST);
+            // a window that itself fills (nearly) the whole work area touches a screen border
+            // at almost every position; moving it must not trigger snap
+            if (CoversRatio(dr, work) >= 0.90 || dr.Width >= work.Width - BorderTol * 2)
+            {
+                candRectOut = bestRect;
+                draggedLeftOut = false;
+                return IntPtr.Zero;
+            }
             Native.EnumWindows(delegate(IntPtr h, IntPtr lParam)
             {
                 if (!IsEligibleWindow(h, dragged)) return true;
+                if (Native.MonitorFromWindow(h, Native.MONITOR_DEFAULTTONEAREST) != mon) return true;
                 RECT cr = GetVisualRect(h);
-                long ov = InterArea(dr, cr);
-                if (ov <= 0) return true;
-                long areaC = AreaOf(cr);
-                bool ok = false;
-                if (IsFullOrMax(h, cr))
+                int ovTop = Math.Max(dr.Top, cr.Top);
+                int ovBot = Math.Min(dr.Bottom, cr.Bottom);
+                int ovY = ovBot - ovTop;
+                if (ovY <= 0) return true;
+                int minH = Math.Min(dr.Height, cr.Height);
+                int needY = Math.Min(120, minH / 2);
+                if (needY < 1) needY = 1;
+                if (ovY < needY) return true;
+                int midY = (ovTop + ovBot) / 2;
+                bool full = IsFullOrMax(h, cr);
+                int dist;
+                bool left;
+                if (full)
                 {
-                    if (ov * 100 >= areaD * 60) ok = true;
-                    else if (PointInRect(pt, cr) && ov * 100 >= areaC * 60) ok = true;
+                    int dl = Math.Abs(dr.Left - cr.Left);
+                    int drt = Math.Abs(dr.Right - cr.Right);
+                    // same width as the candidate = covering it, not a split gesture
+                    if (dl <= BorderTol && drt <= BorderTol) return true;
+                    if (dl <= BorderTol && dl <= drt) { dist = dl; left = true; }
+                    else if (drt <= BorderTol) { dist = drt; left = false; }
+                    else return true;
                 }
                 else
                 {
-                    long minArea = Math.Min(areaD, areaC);
-                    if (ov * 100 >= minArea * 50)
-                    {
-                        POINT cD = Center(dr);
-                        POINT cC = Center(cr);
-                        if (PointInRect(cD, cr) || PointInRect(cC, dr)) ok = true;
-                    }
+                    int d1 = Math.Abs(dr.Right - cr.Left); // dragged window sits left of candidate
+                    int d2 = Math.Abs(dr.Left - cr.Right); // dragged window sits right of candidate
+                    int probeX;
+                    if (d1 <= BorderTol && d1 <= d2) { dist = d1; left = true; probeX = cr.Left + 4; }
+                    else if (d2 <= BorderTol) { dist = d2; left = false; probeX = cr.Right - 4; }
+                    else return true;
+                    // candidate must be the topmost eligible window under the touching border
+                    if (TopEligibleBelow(dragged, probeX, midY) != h) return true;
                 }
-                if (ok)
+                if (dist < bestDist)
                 {
-                    // candidate must be the topmost eligible window directly under the
-                    // overlap centroid; hidden / fully covered windows do not qualify
-                    RECT inter = new RECT(Math.Max(dr.Left, cr.Left), Math.Max(dr.Top, cr.Top), Math.Min(dr.Right, cr.Right), Math.Min(dr.Bottom, cr.Bottom));
-                    POINT cp = Center(inter);
-                    if (TopEligibleBelow(dragged, cp.X, cp.Y) != h) ok = false;
-                }
-                if (ok)
-                {
-                    if (debug) Log("cand 0x" + h.ToString("X") + " ov=" + ov + " aD=" + areaD + " aC=" + areaC + " " + Describe(h));
-                    if (ov > bestOverlap)
-                    {
-                        bestOverlap = ov;
-                        best = h;
-                        bestRect = cr;
-                    }
+                    if (debug) Log("cand 0x" + h.ToString("X") + " dist=" + dist + " full=" + full + " left=" + left + " " + Describe(h));
+                    bestDist = dist;
+                    best = h;
+                    bestRect = cr;
+                    bestLeft = left;
                 }
                 return true;
             }, IntPtr.Zero);
             candRectOut = bestRect;
+            draggedLeftOut = bestLeft;
             return best;
         }
 
@@ -1470,7 +1497,27 @@ namespace WindowSnap
         private void UpdatePreview(IntPtr h, RECT frameRect)
         {
             DateTime now = DateTime.UtcNow;
-            if ((now - lastPreviewCalc).TotalMilliseconds < 100) return;
+            double since = (now - lastPreviewCalc).TotalMilliseconds;
+            if (since < 100)
+            {
+                // trailing refresh: if the pointer stops moving, the last position must still
+                // be evaluated so the preview matches what release will do
+                if (previewPending) return;
+                previewPending = true;
+                int gen = previewGen;
+                Schedule((int)Math.Ceiling(100 - since), delegate
+                {
+                    if (gen != previewGen) return;
+                    previewPending = false;
+                    if (paused || !dragActive || dragHwnd == IntPtr.Zero || dragResized) return;
+                    RECT fr;
+                    if (!Native.GetWindowRect(dragHwnd, out fr)) return;
+                    if (RectNear(fr, dragStartRect, 0)) return;
+                    UpdatePreview(dragHwnd, fr);
+                });
+                return;
+            }
+            lastPreviewCalc = now;
             RECT r = Deflate(frameRect, GetMargins(h));
             POINT cp;
             Native.GetCursorPos(out cp);
@@ -1480,10 +1527,10 @@ namespace WindowSnap
             lastPvY = cp.Y;
             lastPvRect = r;
             RECT cr;
-            IntPtr cand = FindDropCandidate(h, r, out cr);
+            bool draggedLeft;
+            IntPtr cand = FindDropCandidate(h, r, out cr, out draggedLeft);
             if (cand == IntPtr.Zero) { preview.HidePreview(); return; }
             RECT work = WorkArea(cand);
-            bool draggedLeft = CenterX(r) < CenterX(work);
             preview.ShowRect(draggedLeft ? LeftHalf(work) : RightHalf(work));
         }
 
@@ -1654,19 +1701,6 @@ namespace WindowSnap
         {
             return Math.Abs(a.Left - b.Left) <= tol && Math.Abs(a.Top - b.Top) <= tol
                 && Math.Abs(a.Right - b.Right) <= tol && Math.Abs(a.Bottom - b.Bottom) <= tol;
-        }
-
-        private static POINT Center(RECT r)
-        {
-            POINT p;
-            p.X = (r.Left + r.Right) / 2;
-            p.Y = (r.Top + r.Bottom) / 2;
-            return p;
-        }
-
-        private static int CenterX(RECT r)
-        {
-            return (r.Left + r.Right) / 2;
         }
 
         private static bool PointInRect(POINT p, RECT r)

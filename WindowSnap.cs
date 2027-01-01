@@ -528,9 +528,13 @@ namespace WindowSnap
             float dxr = edgeRX - px;
             float qr = 1f - dxr * dxr / rxk2c - dy2;
             float f = 0f;
-            if (ql > 0f) f += ql * ql * SmoothStep((px - edgeLX + 0.6f) / 1.4f);
-            if (qr > 0f) f += qr * qr * SmoothStep((edgeRX - px + 0.6f) / 1.4f);
-            return f;
+            if (ql > 0f) f += ql * ql;
+            if (qr > 0f) f += qr * qr;
+            if (f <= 0f) return 0f;
+            // strictly confine the liquid to the gap between the two borders (never into a window)
+            float mL = SmoothStep((px - edgeLX) / 0.8f);
+            float mR = SmoothStep((edgeRX - px) / 0.8f);
+            return f * mL * mR;
         }
 
         private void RenderPixels()
@@ -992,6 +996,7 @@ namespace WindowSnap
         private IntPtr dragHwnd = IntPtr.Zero;
         private uint dragPid;
         private RECT dragStartRect;
+        private RECT dragStartVis;
         private int dragStartVisW;
         private bool dragStartedMax;
         private bool dragActive;
@@ -1260,15 +1265,17 @@ namespace WindowSnap
                 if (dragStartedMax) dragMoved = true;
                 else if (r.Width != dragStartRect.Width || r.Height != dragStartRect.Height) dragResized = true;
                 else dragMoved = true;
+                bool pairedWindow = pair != null && pair.Contains(dragHwnd);
                 if (dragResized)
                 {
-                    if (pair != null && pair.Contains(dragHwnd)) LiveAdjust(dragHwnd, r);
+                    if (pairedWindow) LiveAdjust(dragHwnd, r);
                     else if (!dragMoved) preview.HidePreview();
                     else UpdatePreview(dragHwnd, r);
                 }
                 else if (dragMoved)
                 {
-                    UpdatePreview(dragHwnd, r);
+                    if (pairedWindow) preview.HidePreview();
+                    else UpdatePreview(dragHwnd, r);
                 }
             }
             catch (Exception ex) { Log("OnLocationEvent error: " + ex.Message); }
@@ -1296,6 +1303,7 @@ namespace WindowSnap
             dragPid = pid;
             dragStartRect = r;
             RECT vr = GetVisualRect(h);
+            dragStartVis = vr;
             dragStartVisW = vr.Width;
             RECT work = WorkArea(h);
             dragStartedMax = Native.IsZoomed(h) || CoversRatio(vr, work) >= 0.90;
@@ -1526,11 +1534,22 @@ namespace WindowSnap
                 }
                 else
                 {
-                    int d1 = Math.Abs(dr.Right - cr.Left); // dragged window sits left of candidate
-                    int d2 = Math.Abs(dr.Left - cr.Right); // dragged window sits right of candidate
+                    // normal windows: the dragged border must approach the candidate border from
+                    // outside without overlapping it; already-adjacent/overlapping windows at drag
+                    // start are suppressed so nudging or separating them never snaps
+                    int gap1 = cr.Left - dr.Right; // dragged window left of candidate
+                    int gap2 = dr.Left - cr.Right; // dragged window right of candidate
                     int probeX;
-                    if (d1 <= BorderTol && d1 <= d2) { dist = d1; left = true; probeX = cr.Left + 4; }
-                    else if (d2 <= BorderTol) { dist = d2; left = false; probeX = cr.Right - 4; }
+                    if (gap1 >= 0 && gap1 <= BorderTol && (gap2 < 0 || gap1 <= gap2))
+                    {
+                        if (!dragStartedMax && cr.Left - dragStartVis.Right <= BorderTol) return true;
+                        dist = gap1; left = true; probeX = cr.Left + 4;
+                    }
+                    else if (gap2 >= 0 && gap2 <= BorderTol)
+                    {
+                        if (!dragStartedMax && dragStartVis.Left - cr.Right <= BorderTol) return true;
+                        dist = gap2; left = false; probeX = cr.Right - 4;
+                    }
                     else return true;
                     // candidate must be the topmost eligible window under the touching border
                     if (TopEligibleBelow(dragged, probeX, midY) != h) return true;
@@ -1973,6 +1992,7 @@ namespace WindowSnap
                     if (gen != previewGen) return;
                     previewPending = false;
                     if (paused || !dragActive || dragHwnd == IntPtr.Zero || (dragResized && !dragMoved)) return;
+                    if (pair != null && pair.Contains(dragHwnd)) { preview.HidePreview(); return; }
                     RECT fr;
                     if (!Native.GetWindowRect(dragHwnd, out fr)) return;
                     if (RectNear(fr, dragStartRect, 0)) return;
@@ -1999,6 +2019,7 @@ namespace WindowSnap
             int draggedEdge = targetFull
                 ? (draggedLeft ? r.Left : r.Right)
                 : (draggedLeft ? r.Right : r.Left);
+            if (targetEdge == draggedEdge) { preview.HidePreview(); return; }
             int ovTop = Math.Max(r.Top, cr.Top);
             int ovBot = Math.Min(r.Bottom, cr.Bottom);
             preview.ShowDrops(targetEdge, draggedEdge, (ovTop + ovBot) / 2, work);

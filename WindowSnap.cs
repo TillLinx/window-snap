@@ -462,14 +462,19 @@ namespace WindowSnap
         private const int BackdropMargin = 12;
         private const int BlurRadius = 5;
         private const float LensMag = 1.10f;
-        private const float GlassAlpha = 0.55f;
-        private const float Milk = 0.06f;
-        private const float Brighten = 2f;
-        private const float RimMin = 0.12f;
-        private const float RimMax = 0.78f;
-        private const float DarkMin = 0.04f;
-        private const float DarkMax = 0.10f;
-        private const float HaloAlpha = 0.10f;
+        private const float GlassAlpha = 0.60f;
+        private const float Milk = 0.55f;
+        private const float Brighten = 26f;
+        private const float TintR = 0.96f;
+        private const float TintG = 0.985f;
+        private const float TintB = 1.02f;
+        private const float Sheen = 0.35f;
+        private const float RimMin = 0.50f;
+        private const float RimMax = 1.00f;
+        private const float RimWidth = 0.65f;
+        private const float DarkMin = 0.12f;
+        private const float DarkMax = 0.30f;
+        private const float HaloAlpha = 0.15f;
         private IntPtr memDc = IntPtr.Zero;
         private IntPtr hBitmap = IntPtr.Zero;
         private IntPtr stockBitmap = IntPtr.Zero;
@@ -590,9 +595,9 @@ namespace WindowSnap
                     bR = bR * 0.90f + lum * 0.10f;
                     bG = bG * 0.90f + lum * 0.10f;
                     bB = bB * 0.90f + lum * 0.10f;
-                    float glR = bR * (1f - Milk) + 255f * Milk + Brighten;
-                    float glG = bG * (1f - Milk) + 255f * Milk + Brighten;
-                    float glB = bB * (1f - Milk) + 255f * Milk + Brighten;
+                    float glR = (bR * (1f - Milk) + 255f * Milk + Brighten) * TintR;
+                    float glG = (bG * (1f - Milk) + 255f * Milk + Brighten) * TintG;
+                    float glB = (bB * (1f - Milk) + 255f * Milk + Brighten) * TintB;
                     if (glR > 255f) glR = 255f;
                     if (glG > 255f) glG = 255f;
                     if (glB > 255f) glB = 255f;
@@ -601,7 +606,17 @@ namespace WindowSnap
                     float cr = glR * glassA;
                     float cg = glG * glassA;
                     float cb = glB * glassA;
-                    float inner = SmoothStep((f - th) / 0.42f);
+                    // bright sheen: base lift over the whole lens + stronger highlight near the top
+                    float topK = SmoothStep(1f - py / (SurfaceH * 0.25f));
+                    float sheen = Sheen * s * (0.25f + 0.75f * topK);
+                    if (sheen > 0f)
+                    {
+                        cr = 255f * sheen + cr * (1f - sheen);
+                        cg = 255f * sheen + cg * (1f - sheen);
+                        cb = 255f * sheen + cb * (1f - sheen);
+                        A = sheen + A * (1f - sheen);
+                    }
+                    float inner = SmoothStep((f - th) / RimWidth);
                     float rimBand = s - inner;
                     if (rimBand < 0f) rimBand = 0f;
                     float gx = FieldAt(px + 0.5f, py) - FieldAt(px - 0.5f, py);
@@ -635,10 +650,10 @@ namespace WindowSnap
                         pixelBuf[i + 3] = 0;
                         continue;
                     }
-                    // premultiplied RGBA (UpdateLayeredWindow AlphaFormat=1)
-                    pixelBuf[i] = (byte)(cb + 0.5f);
-                    pixelBuf[i + 1] = (byte)(cg + 0.5f);
-                    pixelBuf[i + 2] = (byte)(cr + 0.5f);
+                    // straight RGBA: GDI+ GetHbitmap premultiplies 32bppArgb when building the DIB
+                    pixelBuf[i] = (byte)(cb / A + 0.5f);
+                    pixelBuf[i + 1] = (byte)(cg / A + 0.5f);
+                    pixelBuf[i + 2] = (byte)(cr / A + 0.5f);
                     pixelBuf[i + 3] = (byte)(A * 255f + 0.5f);
                 }
             }
@@ -686,9 +701,10 @@ namespace WindowSnap
                                 float den = 1f - ea;
                                 if (den > 0.03f)
                                 {
-                                    bb = (bb - pixelBuf[oi] * blend) / den;
-                                    gg = (gg - pixelBuf[oi + 1] * blend) / den;
-                                    rr = (rr - pixelBuf[oi + 2] * blend) / den;
+                                    // pixelBuf holds straight color; on-screen contribution is color * ea
+                                    bb = (bb - pixelBuf[oi] * ea) / den;
+                                    gg = (gg - pixelBuf[oi + 1] * ea) / den;
+                                    rr = (rr - pixelBuf[oi + 2] * ea) / den;
                                     if (bb < 0f) bb = 0f; else if (bb > 255f) bb = 255f;
                                     if (gg < 0f) gg = 0f; else if (gg > 255f) gg = 255f;
                                     if (rr < 0f) rr = 0f; else if (rr > 255f) rr = 255f;
@@ -996,9 +1012,9 @@ namespace WindowSnap
         private IntPtr dragHwnd = IntPtr.Zero;
         private uint dragPid;
         private RECT dragStartRect;
-        private RECT dragStartVis;
         private int dragStartVisW;
         private bool dragStartedMax;
+        private PairInfo dragOrigPair;
         private bool dragActive;
         private bool dragResized;
         private bool dragMoved;
@@ -1015,6 +1031,7 @@ namespace WindowSnap
         private RECT finStartRect;
         private int finStartVisW;
         private bool finStartedMax;
+        private PairInfo finOrigPair;
 
         private sealed class SchedTask
         {
@@ -1265,17 +1282,18 @@ namespace WindowSnap
                 if (dragStartedMax) dragMoved = true;
                 else if (r.Width != dragStartRect.Width || r.Height != dragStartRect.Height) dragResized = true;
                 else dragMoved = true;
-                bool pairedWindow = pair != null && pair.Contains(dragHwnd);
                 if (dragResized)
                 {
-                    if (pairedWindow) LiveAdjust(dragHwnd, r);
+                    if (pair != null && pair.Contains(dragHwnd)) LiveAdjust(dragHwnd, r);
                     else if (!dragMoved) preview.HidePreview();
                     else UpdatePreview(dragHwnd, r);
                 }
                 else if (dragMoved)
                 {
-                    if (pairedWindow) preview.HidePreview();
-                    else UpdatePreview(dragHwnd, r);
+                    // moving a linked window breaks the link at once; the rest of the drag
+                    // behaves like any normal drag (preview and drop snap stay available)
+                    if (pair != null && pair.Contains(dragHwnd)) Dissolve("moved away");
+                    UpdatePreview(dragHwnd, r);
                 }
             }
             catch (Exception ex) { Log("OnLocationEvent error: " + ex.Message); }
@@ -1303,10 +1321,10 @@ namespace WindowSnap
             dragPid = pid;
             dragStartRect = r;
             RECT vr = GetVisualRect(h);
-            dragStartVis = vr;
             dragStartVisW = vr.Width;
             RECT work = WorkArea(h);
             dragStartedMax = Native.IsZoomed(h) || CoversRatio(vr, work) >= 0.90;
+            dragOrigPair = (pair != null && pair.Contains(h)) ? pair : null;
             dragActive = true;
             dragResized = false;
             dragMoved = false;
@@ -1339,6 +1357,8 @@ namespace WindowSnap
                 finStartRect = dragStartRect;
                 finStartVisW = dragStartVisW;
                 finStartedMax = dragStartedMax;
+                finOrigPair = dragOrigPair;
+                dragOrigPair = null;
                 Log("end hwnd=0x" + h.ToString("X") + " moved=" + dragMoved + " resized=" + dragResized);
                 dragHwnd = IntPtr.Zero;
                 UpdatePollTimer();
@@ -1393,7 +1413,10 @@ namespace WindowSnap
             bool paired = pair != null && pair.Contains(h);
             if (RectNear(f, finStartRect, 0))
             {
-                if (paired) RestorePairAfterCancel(pair);
+                // ESC or dragged back to the exact start: the pair was dissolved on first
+                // move, so reattach the snapshot before validating its geometry
+                PairInfo keep = paired ? pair : finOrigPair;
+                if (keep != null) RestorePairAfterCancel(keep);
                 return;
             }
             bool resized = !finStartedMax && (f.Width != finStartRect.Width || f.Height != finStartRect.Height);
@@ -1405,9 +1428,8 @@ namespace WindowSnap
             }
             if (paired)
             {
-                // dragging a paired window away unlinks it; do not re-snap to something behind
+                // safety net when no move event dissolved the link; keep evaluating drop snap
                 Dissolve("moved away");
-                return;
             }
             if (Native.IsZoomed(h)) return; // dropped at top edge -> leave OS maximize
             RECT work = WorkArea(h);
@@ -1429,6 +1451,12 @@ namespace WindowSnap
             RECT b = GetVisualRect(p.B);
             if (RectNear(a, p.RectA, ValidTolerance) && RectNear(b, p.RectB, ValidTolerance))
             {
+                if (pair != p)
+                {
+                    pair = p;
+                    UpdatePollTimer();
+                    Log("cancel: pair reattached");
+                }
                 p.BusyUntil = DateTime.UtcNow.AddMilliseconds(300);
                 Log("cancel: pair geometry kept");
                 return;
@@ -1440,6 +1468,12 @@ namespace WindowSnap
             {
                 p.RectA = a;
                 p.RectB = b;
+                if (pair != p)
+                {
+                    pair = p;
+                    UpdatePollTimer();
+                    Log("cancel: pair reattached");
+                }
                 p.BusyUntil = DateTime.UtcNow.AddMilliseconds(300);
                 Log("cancel: pair geometry restored");
             }
@@ -1535,19 +1569,16 @@ namespace WindowSnap
                 else
                 {
                     // normal windows: the dragged border must approach the candidate border from
-                    // outside without overlapping it; already-adjacent/overlapping windows at drag
-                    // start are suppressed so nudging or separating them never snaps
+                    // outside; overlapping windows (negative gap) never trigger
                     int gap1 = cr.Left - dr.Right; // dragged window left of candidate
                     int gap2 = dr.Left - cr.Right; // dragged window right of candidate
                     int probeX;
                     if (gap1 >= 0 && gap1 <= BorderTol && (gap2 < 0 || gap1 <= gap2))
                     {
-                        if (!dragStartedMax && cr.Left - dragStartVis.Right <= BorderTol) return true;
                         dist = gap1; left = true; probeX = cr.Left + 4;
                     }
                     else if (gap2 >= 0 && gap2 <= BorderTol)
                     {
-                        if (!dragStartedMax && dragStartVis.Left - cr.Right <= BorderTol) return true;
                         dist = gap2; left = false; probeX = cr.Right - 4;
                     }
                     else return true;
@@ -1992,7 +2023,6 @@ namespace WindowSnap
                     if (gen != previewGen) return;
                     previewPending = false;
                     if (paused || !dragActive || dragHwnd == IntPtr.Zero || (dragResized && !dragMoved)) return;
-                    if (pair != null && pair.Contains(dragHwnd)) { preview.HidePreview(); return; }
                     RECT fr;
                     if (!Native.GetWindowRect(dragHwnd, out fr)) return;
                     if (RectNear(fr, dragStartRect, 0)) return;

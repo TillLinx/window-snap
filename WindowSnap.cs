@@ -451,14 +451,14 @@ namespace WindowSnap
         private const double FadeMs = 90.0;
         private const int StartAlpha = 30;
         private const int TargetAlpha = 255;
-        // metaball droplet hint: two droplets at the contact seam merge as the gap closes
-        private const int SurfaceW = 80;
-        private const int SurfaceH = 104;
-        private const float DropRx = 16f;
-        private const float DropRy = 40f;
+        // metaball droplet hint: two round droplets at the contact seam merge into one round drop
+        private const int SurfaceW = 64;
+        private const int SurfaceH = 40;
+        private const float DropR = 12f;
         private const float FieldThreshold = 0.12f;
-        private const float SepFactor = 1.6f;
-        private const float MaxSep = 25.6f;
+        private const float SepFactor = 1.5f;
+        private const float MaxSep = 24f;
+        private static readonly float[] SubOffs = { -1f / 3f, 0f, 1f / 3f };
         private IntPtr memDc = IntPtr.Zero;
         private IntPtr hBitmap = IntPtr.Zero;
         private IntPtr stockBitmap = IntPtr.Zero;
@@ -506,64 +506,69 @@ namespace WindowSnap
             return x * x * (3f - 2f * x);
         }
 
-        // sum of two soft elliptical metaball fields; threshold gives an organic merged outline
+        // sum of two soft circular metaball fields, 3x3 supersampled; threshold gives a smooth
+        // organic outline that fuses into a single round drop as the separation closes
         private void RenderPixels(float sep)
         {
             float frac = (float)Math.Sqrt(1.0 - Math.Sqrt(FieldThreshold));
-            float rxK = DropRx / frac;
-            float ryK = DropRy / frac;
+            float rK = DropR / frac;
+            float rk2 = rK * rK;
             float cx = SurfaceW * 0.5f;
             float cy = SurfaceH * 0.5f;
             float half = sep * 0.5f;
-            const float fgR = 232f, fgG = 245f, fgB = 255f;
+            const float fgR = 234f, fgG = 246f, fgB = 255f;
             float th = FieldThreshold;
-            float haloTh = th * 0.35f;
-            float haloRange = th * 0.9f;
+            float haloTh = th * 0.25f;
+            float haloRange = th * 1.15f;
             int stride = SurfaceW * 4;
             for (int y = 0; y < SurfaceH; y++)
             {
-                float dy = (y - cy) / ryK;
-                float dy2 = dy * dy;
-                int row = y * stride;
-                if (dy2 >= 1f)
+                float yMid = y + 0.5f - cy;
+                if (Math.Abs(yMid) > rK + 0.8f)
                 {
-                    Array.Clear(pixelBuf, row, stride);
+                    Array.Clear(pixelBuf, y * stride, stride);
                     continue;
                 }
+                int row = y * stride;
                 for (int x = 0; x < SurfaceW; x++)
                 {
-                    float field = 0f;
-                    float dx1 = (x - (cx - half)) / rxK;
-                    float q = 1f - dx1 * dx1 - dy2;
-                    if (q > 0f) field += q * q;
-                    float dx2 = (x - (cx + half)) / rxK;
-                    q = 1f - dx2 * dx2 - dy2;
-                    if (q > 0f) field += q * q;
-                    if (field <= haloTh)
+                    float sumC = 0f, sumA = 0f;
+                    for (int sy = 0; sy < 3; sy++)
                     {
-                        pixelBuf[row + x * 4] = 0;
-                        pixelBuf[row + x * 4 + 1] = 0;
-                        pixelBuf[row + x * 4 + 2] = 0;
-                        pixelBuf[row + x * 4 + 3] = 0;
-                        continue;
+                        float dy = y + 0.5f + SubOffs[sy] - cy;
+                        float dy2 = dy * dy;
+                        for (int sx = 0; sx < 3; sx++)
+                        {
+                            float dx = x + 0.5f + SubOffs[sx] - cx;
+                            float field = 0f;
+                            float d1 = dx + half;
+                            float q = 1f - (d1 * d1 + dy2) / rk2;
+                            if (q > 0f) field += q * q;
+                            float d2 = dx - half;
+                            q = 1f - (d2 * d2 + dy2) / rk2;
+                            if (q > 0f) field += q * q;
+                            float c = SmoothStep((field - th) / 0.7f) * 0.78f;
+                            float h = SmoothStep((field - haloTh) / haloRange) * 0.22f;
+                            sumC += c;
+                            sumA += c + h * (1f - c);
+                        }
                     }
-                    float c = SmoothStep((field - th) / 0.55f) * 0.80f;
-                    float h = SmoothStep((field - haloTh) / haloRange) * 0.30f;
-                    float outA = c + h * (1f - c);
-                    if (outA <= 0.002f)
-                    {
-                        pixelBuf[row + x * 4] = 0;
-                        pixelBuf[row + x * 4 + 1] = 0;
-                        pixelBuf[row + x * 4 + 2] = 0;
-                        pixelBuf[row + x * 4 + 3] = 0;
-                        continue;
-                    }
-                    float k = c;
+                    float avgC = sumC / 9f;
+                    float avgA = sumA / 9f;
                     int i = row + x * 4;
-                    pixelBuf[i] = (byte)(fgB * k + 0.5f);
-                    pixelBuf[i + 1] = (byte)(fgG * k + 0.5f);
-                    pixelBuf[i + 2] = (byte)(fgR * k + 0.5f);
-                    pixelBuf[i + 3] = (byte)(outA * 255f + 0.5f);
+                    if (avgA <= 0.0005f)
+                    {
+                        pixelBuf[i] = 0;
+                        pixelBuf[i + 1] = 0;
+                        pixelBuf[i + 2] = 0;
+                        pixelBuf[i + 3] = 0;
+                        continue;
+                    }
+                    // premultiplied RGBA (UpdateLayeredWindow AlphaFormat=1)
+                    pixelBuf[i] = (byte)(fgB * avgC + 0.5f);
+                    pixelBuf[i + 1] = (byte)(fgG * avgC + 0.5f);
+                    pixelBuf[i + 2] = (byte)(fgR * avgC + 0.5f);
+                    pixelBuf[i + 3] = (byte)(avgA * 255f + 0.5f);
                 }
             }
         }

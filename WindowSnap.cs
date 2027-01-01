@@ -451,27 +451,32 @@ namespace WindowSnap
         private const double FadeMs = 90.0;
         private const int StartAlpha = 30;
         private const int TargetAlpha = 255;
-        // single round Liquid Glass lens: blurred + slightly magnified backdrop, faint white
-        // veil, dark hairline edge, bright top-left rim, soft drop shadow
+        // translucent glass seep: each window edge lets out a soft half-ellipse of liquid glass
+        // that stretches toward the other as the gap closes and fuses into a thin glass seam
         private const int SurfaceW = 48;
-        private const int SurfaceH = 48;
-        private const float LensR = 13f;
+        private const int SurfaceH = 72;
+        private const float MaxReach = 11f;
+        private const float MinReach = 4f;
+        private const float LensRy = 22f;
+        private const float FieldThreshold = 0.12f;
         private const int BackdropMargin = 12;
         private const int BlurRadius = 5;
-        private const float LensMag = 1.15f;
-        private const float GlassAlpha = 0.84f;
-        private const float Milk = 0.20f;
-        private const float Brighten = 4f;
-        private const float RimMin = 0.18f;
-        private const float RimMax = 0.95f;
-        private const float DarkMin = 0.06f;
-        private const float DarkMax = 0.18f;
-        private const float HaloAlpha = 0.16f;
+        private const float LensMag = 1.10f;
+        private const float GlassAlpha = 0.55f;
+        private const float Milk = 0.06f;
+        private const float Brighten = 2f;
+        private const float RimMin = 0.12f;
+        private const float RimMax = 0.78f;
+        private const float DarkMin = 0.04f;
+        private const float DarkMax = 0.10f;
+        private const float HaloAlpha = 0.10f;
         private IntPtr memDc = IntPtr.Zero;
         private IntPtr hBitmap = IntPtr.Zero;
         private IntPtr stockBitmap = IntPtr.Zero;
         private int originX, originY;
         private int lastAlpha = TargetAlpha;
+        private float edgeLX, edgeRX, reach;
+        private float rxk2c, ryk2c;
         private readonly byte[] pixelBuf = new byte[SurfaceW * SurfaceH * 4];
         private int[] blurR, blurG, blurB;
         private int capX, capY, capW, capH;
@@ -514,6 +519,20 @@ namespace WindowSnap
             return x * x * (3f - 2f * x);
         }
 
+        private float FieldAt(float px, float py)
+        {
+            float dy = py - SurfaceH * 0.5f;
+            float dy2 = dy * dy / ryk2c;
+            float dxl = px - edgeLX;
+            float ql = 1f - dxl * dxl / rxk2c - dy2;
+            float dxr = edgeRX - px;
+            float qr = 1f - dxr * dxr / rxk2c - dy2;
+            float f = 0f;
+            if (ql > 0f) f += ql * ql * SmoothStep((px - edgeLX + 0.6f) / 1.4f);
+            if (qr > 0f) f += qr * qr * SmoothStep((edgeRX - px + 0.6f) / 1.4f);
+            return f;
+        }
+
         private void RenderPixels()
         {
             float cx = SurfaceW * 0.5f;
@@ -521,23 +540,22 @@ namespace WindowSnap
             float lensCx = originX + cx;
             float lensCy = originY + cy;
             const float lx = -0.5f, ly = -0.866f;
-            float r = LensR;
+            float th = FieldThreshold;
+            float haloTh = th * 0.15f;
             int stride = SurfaceW * 4;
             for (int y = 0; y < SurfaceH; y++)
             {
                 int row = y * stride;
                 float syG = lensCy + (originY + y + 0.5f - lensCy) / LensMag - 0.5f;
-                float dy = y + 0.5f - cy;
+                float py = y + 0.5f;
                 for (int x = 0; x < SurfaceW; x++)
                 {
-                    float dx = x + 0.5f - cx;
-                    float dist = (float)Math.Sqrt(dx * dx + dy * dy);
-                    float s = SmoothStep((r - dist) / 1.1f);
-                    float sdx = dx - 1.2f, sdy = dy - 2.0f;
-                    float sdist = (float)Math.Sqrt(sdx * sdx + sdy * sdy);
-                    float shadow = SmoothStep((r + 2.5f - sdist) / 5f) * HaloAlpha;
+                    float px = x + 0.5f;
+                    float f = FieldAt(px, py);
+                    float s = SmoothStep((f - th) / 0.16f);
+                    float halo = SmoothStep((f - haloTh) / (th * 1.3f)) * HaloAlpha;
                     int i = row + x * 4;
-                    if (s <= 0f && shadow <= 0.0005f)
+                    if (s <= 0f && halo <= 0.0005f)
                     {
                         pixelBuf[i] = 0;
                         pixelBuf[i + 1] = 0;
@@ -565,9 +583,9 @@ namespace WindowSnap
                         bB = blurB[i00] * w00 + blurB[i10] * w10 + blurB[i01] * w01 + blurB[i11] * w11;
                     }
                     float lum = (bR + bG + bB) / 3f;
-                    bR = bR * 0.80f + lum * 0.20f;
-                    bG = bG * 0.80f + lum * 0.20f;
-                    bB = bB * 0.80f + lum * 0.20f;
+                    bR = bR * 0.90f + lum * 0.10f;
+                    bG = bG * 0.90f + lum * 0.10f;
+                    bB = bB * 0.90f + lum * 0.10f;
                     float glR = bR * (1f - Milk) + 255f * Milk + Brighten;
                     float glG = bG * (1f - Milk) + 255f * Milk + Brighten;
                     float glB = bB * (1f - Milk) + 255f * Milk + Brighten;
@@ -575,15 +593,18 @@ namespace WindowSnap
                     if (glG > 255f) glG = 255f;
                     if (glB > 255f) glB = 255f;
                     float glassA = s * GlassAlpha;
-                    float A = glassA + shadow * (1f - glassA);
+                    float A = glassA + halo * (1f - glassA);
                     float cr = glR * glassA;
                     float cg = glG * glassA;
                     float cb = glB * glassA;
-                    float inner = SmoothStep((r - 1.4f - dist) / 1.0f);
+                    float inner = SmoothStep((f - th) / 0.42f);
                     float rimBand = s - inner;
                     if (rimBand < 0f) rimBand = 0f;
-                    float facing = 0f;
-                    if (dist > 0.001f) facing = (dx * lx + dy * ly) / dist;
+                    float gx = FieldAt(px + 0.5f, py) - FieldAt(px - 0.5f, py);
+                    float gy = FieldAt(px, py + 0.5f) - FieldAt(px, py - 0.5f);
+                    float nx = -gx, ny = -gy;
+                    float glen = (float)Math.Sqrt(nx * nx + ny * ny) + 1e-6f;
+                    float facing = (nx * lx + ny * ly) / glen;
                     if (facing < -1f) facing = -1f; else if (facing > 1f) facing = 1f;
                     float darkA = rimBand * (DarkMin + DarkMax * Math.Max(-facing, 0f));
                     if (darkA > 0f)
@@ -844,7 +865,12 @@ namespace WindowSnap
         public void ShowDrops(int targetEdgeX, int draggedEdgeX, int midY, RECT work)
         {
             if (work.Width <= 0 || work.Height <= 0) { HidePreview(); return; }
-            float cx = (targetEdgeX + draggedEdgeX) * 0.5f;
+            int xL = Math.Min(targetEdgeX, draggedEdgeX);
+            int xR = Math.Max(targetEdgeX, draggedEdgeX);
+            float gap = xR - xL;
+            if (gap > 16f) gap = 16f;
+            float newReach = MinReach + (MaxReach - MinReach) * (1f - gap / 16f);
+            float cx = (xL + xR) * 0.5f;
             int ox = (int)Math.Round(cx) - SurfaceW / 2;
             int oy = midY - SurfaceH / 2;
             int maxOx = work.Right - SurfaceW;
@@ -855,10 +881,23 @@ namespace WindowSnap
             if (maxOy < work.Top) maxOy = work.Top;
             if (oy < work.Top) oy = work.Top;
             if (oy > maxOy) oy = maxOy;
-            if (Visible && ox == originX && oy == originY) return;
+            float newEdgeL = xL - ox;
+            float newEdgeR = xR - ox;
+            if (Visible && ox == originX && oy == originY
+                && Math.Abs(newReach - reach) < 0.01f
+                && Math.Abs(newEdgeL - edgeLX) < 0.01f
+                && Math.Abs(newEdgeR - edgeRX) < 0.01f) return;
             CaptureBackdrop(ox, oy, work);
             originX = ox;
             originY = oy;
+            edgeLX = newEdgeL;
+            edgeRX = newEdgeR;
+            reach = newReach;
+            float fracC = (float)Math.Sqrt(1.0 - Math.Sqrt(FieldThreshold));
+            float rxK = reach / fracC;
+            float ryK = LensRy / fracC;
+            rxk2c = rxK * rxK;
+            ryk2c = ryK * ryK;
             Rectangle want = new Rectangle(ox, oy, SurfaceW, SurfaceH);
             if (Bounds != want) Bounds = want;
             if (!Visible)

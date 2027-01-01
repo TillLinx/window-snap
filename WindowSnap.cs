@@ -446,38 +446,32 @@ namespace WindowSnap
 
     internal sealed class PreviewForm : Form
     {
-        private readonly System.Windows.Forms.Timer animTimer;
+        private readonly System.Windows.Forms.Timer fadeTimer;
         private DateTime fadeStart;
         private const double FadeMs = 90.0;
         private const int StartAlpha = 30;
         private const int TargetAlpha = 255;
-        // metaball droplet hint: two round droplets at the contact seam merge into one round drop
-        private const int SurfaceW = 64;
-        private const int SurfaceH = 40;
-        private const float DropR = 12f;
-        private const float FieldThreshold = 0.12f;
-        private const float SepFactor = 1.5f;
-        private const float MaxSep = 24f;
+        // single round Liquid Glass lens: blurred + slightly magnified backdrop, faint white
+        // veil, dark hairline edge, bright top-left rim, soft drop shadow
+        private const int SurfaceW = 48;
+        private const int SurfaceH = 48;
+        private const float LensR = 13f;
         private const int BackdropMargin = 12;
         private const int BlurRadius = 5;
-        private const float LensMag = 1.18f;
+        private const float LensMag = 1.15f;
         private const float GlassAlpha = 0.84f;
-        private const float Milk = 0.22f;
+        private const float Milk = 0.20f;
         private const float Brighten = 4f;
-        private const float RimMin = 0.22f;
-        private const float RimMax = 1.0f;
-        private const float DarkMin = 0.03f;
-        private const float DarkMax = 0.10f;
-        private const float HaloAlpha = 0.14f;
-        private const float GlintAlpha = 0.45f;
-        private static readonly float[] SubOffs = { -1f / 3f, 0f, 1f / 3f };
+        private const float RimMin = 0.18f;
+        private const float RimMax = 0.95f;
+        private const float DarkMin = 0.06f;
+        private const float DarkMax = 0.18f;
+        private const float HaloAlpha = 0.16f;
         private IntPtr memDc = IntPtr.Zero;
         private IntPtr hBitmap = IntPtr.Zero;
         private IntPtr stockBitmap = IntPtr.Zero;
         private int originX, originY;
         private int lastAlpha = TargetAlpha;
-        private float targetSep;
-        private float currentSep;
         private readonly byte[] pixelBuf = new byte[SurfaceW * SurfaceH * 4];
         private int[] blurR, blurG, blurB;
         private int capX, capY, capW, capH;
@@ -505,9 +499,9 @@ namespace WindowSnap
             StartPosition = FormStartPosition.Manual;
             AutoScaleMode = AutoScaleMode.None;
             SetStyle(ControlStyles.UserPaint | ControlStyles.Opaque | ControlStyles.AllPaintingInWmPaint, true);
-            animTimer = new System.Windows.Forms.Timer();
-            animTimer.Interval = 16;
-            animTimer.Tick += OnTick;
+            fadeTimer = new System.Windows.Forms.Timer();
+            fadeTimer.Interval = 16;
+            fadeTimer.Tick += OnFade;
         }
 
         protected override void OnPaint(PaintEventArgs e) { }
@@ -520,38 +514,37 @@ namespace WindowSnap
             return x * x * (3f - 2f * x);
         }
 
-        // Liquid Glass droplets: refracted/magnified blurred backdrop, low-opacity clear glass,
-        // dark thin edge, bright directional rim + top-left glint, soft drop shadow
-        private void RenderPixels(float sep)
+        private void RenderPixels()
         {
-            float frac = (float)Math.Sqrt(1.0 - Math.Sqrt(FieldThreshold));
-            float rK = DropR / frac;
-            float rk2 = rK * rK;
             float cx = SurfaceW * 0.5f;
             float cy = SurfaceH * 0.5f;
-            float half = sep * 0.5f;
-            float th = FieldThreshold;
-            float haloTh = th * 0.20f;
-            float haloRange = th * 1.5f;
             float lensCx = originX + cx;
             float lensCy = originY + cy;
-            const float lx = -0.55f, ly = -0.835f;
-            float glintSigma2 = 2f * (DropR * 0.30f) * (DropR * 0.30f);
-            float glintOffX = DropR * 0.30f;
-            float glintOffY = DropR * 0.34f;
+            const float lx = -0.5f, ly = -0.866f;
+            float r = LensR;
             int stride = SurfaceW * 4;
             for (int y = 0; y < SurfaceH; y++)
             {
-                float yMid = y + 0.5f - cy;
-                if (Math.Abs(yMid) > rK + 0.8f)
-                {
-                    Array.Clear(pixelBuf, y * stride, stride);
-                    continue;
-                }
                 int row = y * stride;
                 float syG = lensCy + (originY + y + 0.5f - lensCy) / LensMag - 0.5f;
+                float dy = y + 0.5f - cy;
                 for (int x = 0; x < SurfaceW; x++)
                 {
+                    float dx = x + 0.5f - cx;
+                    float dist = (float)Math.Sqrt(dx * dx + dy * dy);
+                    float s = SmoothStep((r - dist) / 1.1f);
+                    float sdx = dx - 1.2f, sdy = dy - 2.0f;
+                    float sdist = (float)Math.Sqrt(sdx * sdx + sdy * sdy);
+                    float shadow = SmoothStep((r + 2.5f - sdist) / 5f) * HaloAlpha;
+                    int i = row + x * 4;
+                    if (s <= 0f && shadow <= 0.0005f)
+                    {
+                        pixelBuf[i] = 0;
+                        pixelBuf[i + 1] = 0;
+                        pixelBuf[i + 2] = 0;
+                        pixelBuf[i + 3] = 0;
+                        continue;
+                    }
                     float sxG = lensCx + (originX + x + 0.5f - lensCx) / LensMag - 0.5f;
                     float bu = sxG - capX, bv = syG - capY;
                     int iu = (int)Math.Floor(bu), iv = (int)Math.Floor(bv);
@@ -560,11 +553,13 @@ namespace WindowSnap
                     int iu1 = Math.Max(0, Math.Min(capW - 1, iu + 1));
                     int iv0 = Math.Max(0, Math.Min(capH - 1, iv));
                     int iv1 = Math.Max(0, Math.Min(capH - 1, iv + 1));
-                    float w00 = (1f - fu) * (1f - fv), w10 = fu * (1f - fv), w01 = (1f - fu) * fv, w11 = fu * fv;
+                    float w00 = (1f - fu) * (1f - fv), w10 = fu * (1f - fv);
+                    float w01 = (1f - fu) * fv, w11 = fu * fv;
                     float bR = 128f, bG = 128f, bB = 128f;
                     if (blurR != null)
                     {
-                        int i00 = iv0 * capW + iu0, i10 = iv0 * capW + iu1, i01 = iv1 * capW + iu0, i11 = iv1 * capW + iu1;
+                        int i00 = iv0 * capW + iu0, i10 = iv0 * capW + iu1;
+                        int i01 = iv1 * capW + iu0, i11 = iv1 * capW + iu1;
                         bR = blurR[i00] * w00 + blurR[i10] * w10 + blurR[i01] * w01 + blurR[i11] * w11;
                         bG = blurG[i00] * w00 + blurG[i10] * w10 + blurG[i01] * w01 + blurG[i11] * w11;
                         bB = blurB[i00] * w00 + blurB[i10] * w10 + blurB[i01] * w01 + blurB[i11] * w11;
@@ -579,102 +574,35 @@ namespace WindowSnap
                     if (glR > 255f) glR = 255f;
                     if (glG > 255f) glG = 255f;
                     if (glB > 255f) glB = 255f;
-                    float sumR = 0f, sumG = 0f, sumB = 0f, sumA = 0f;
-                    for (int sy = 0; sy < 3; sy++)
+                    float glassA = s * GlassAlpha;
+                    float A = glassA + shadow * (1f - glassA);
+                    float cr = glR * glassA;
+                    float cg = glG * glassA;
+                    float cb = glB * glassA;
+                    float inner = SmoothStep((r - 1.4f - dist) / 1.0f);
+                    float rimBand = s - inner;
+                    if (rimBand < 0f) rimBand = 0f;
+                    float facing = 0f;
+                    if (dist > 0.001f) facing = (dx * lx + dy * ly) / dist;
+                    if (facing < -1f) facing = -1f; else if (facing > 1f) facing = 1f;
+                    float darkA = rimBand * (DarkMin + DarkMax * Math.Max(-facing, 0f));
+                    if (darkA > 0f)
                     {
-                        float dy = y + 0.5f + SubOffs[sy] - cy;
-                        float dy2 = dy * dy;
-                        float dyS = dy - 2.0f;
-                        float dyS2 = dyS * dyS;
-                        for (int sx = 0; sx < 3; sx++)
-                        {
-                            float dx = x + 0.5f + SubOffs[sx] - cx;
-                            float field = 0f, gx = 0f, gy = 0f;
-                            float fieldS = 0f;
-                            float d1 = dx + half;
-                            float q = 1f - (d1 * d1 + dy2) / rk2;
-                            if (q > 0f)
-                            {
-                                field += q * q;
-                                gx -= 4f * q * d1 / rk2;
-                                gy -= 4f * q * dy / rk2;
-                            }
-                            float d2 = dx - half;
-                            q = 1f - (d2 * d2 + dy2) / rk2;
-                            if (q > 0f)
-                            {
-                                field += q * q;
-                                gx -= 4f * q * d2 / rk2;
-                                gy -= 4f * q * dy / rk2;
-                            }
-                            float d1s = d1 - 1.2f;
-                            float qs = 1f - (d1s * d1s + dyS2) / rk2;
-                            if (qs > 0f) fieldS += qs * qs;
-                            float d2s = d2 - 1.2f;
-                            qs = 1f - (d2s * d2s + dyS2) / rk2;
-                            if (qs > 0f) fieldS += qs * qs;
-                            float s = SmoothStep((field - th) / 0.16f);
-                            float haloA = SmoothStep((fieldS - haloTh) / haloRange) * HaloAlpha;
-                            if (s <= 0f && haloA <= 0f) continue;
-                            float inner = SmoothStep((field - th) / 0.45f);
-                            float rimBand = s - inner;
-                            if (rimBand < 0f) rimBand = 0f;
-                            float nx = -gx, ny = -gy;
-                            float glen = (float)Math.Sqrt(nx * nx + ny * ny) + 1e-6f;
-                            nx /= glen;
-                            ny /= glen;
-                            float facing = nx * lx + ny * ly;
-                            if (facing < -1f) facing = -1f; else if (facing > 1f) facing = 1f;
-                            float glassA = s * GlassAlpha;
-                            float A = glassA + haloA * (1f - glassA);
-                            float cr = glR * glassA;
-                            float cg = glG * glassA;
-                            float cb = glB * glassA;
-                            float darkA = rimBand * (DarkMin + DarkMax * Math.Max(-facing, 0f));
-                            if (darkA > 0f)
-                            {
-                                cr *= (1f - darkA);
-                                cg *= (1f - darkA);
-                                cb *= (1f - darkA);
-                                A = darkA + A * (1f - darkA);
-                            }
-                            float posFacing = facing > 0f ? facing : 0f;
-                            float rimA = rimBand * (RimMin + (RimMax - RimMin) * (float)Math.Pow(posFacing, 1.2));
-                            if (rimA > 0f)
-                            {
-                                cr = 255f * rimA + cr * (1f - rimA);
-                                cg = 255f * rimA + cg * (1f - rimA);
-                                cb = 255f * rimA + cb * (1f - rimA);
-                                A = rimA + A * (1f - rimA);
-                            }
-                            if (GlintAlpha > 0f && inner > 0f)
-                            {
-                                float px = x + 0.5f + SubOffs[sx];
-                                float py = y + 0.5f + SubOffs[sy];
-                                float g1x = px - (cx - half - glintOffX);
-                                float g1y = py - (cy - glintOffY);
-                                float gauss = (float)Math.Exp(-(g1x * g1x + g1y * g1y) / glintSigma2);
-                                float g2x = px - (cx + half - glintOffX);
-                                float g2y = py - (cy - glintOffY);
-                                float g2 = (float)Math.Exp(-(g2x * g2x + g2y * g2y) / glintSigma2);
-                                if (g2 > gauss) gauss = g2;
-                                float spec = gauss * inner * GlintAlpha;
-                                if (spec > 0.001f)
-                                {
-                                    cr = 255f * spec + cr * (1f - spec);
-                                    cg = 255f * spec + cg * (1f - spec);
-                                    cb = 255f * spec + cb * (1f - spec);
-                                    A = spec + A * (1f - spec);
-                                }
-                            }
-                            sumR += cr;
-                            sumG += cg;
-                            sumB += cb;
-                            sumA += A;
-                        }
+                        cr *= (1f - darkA);
+                        cg *= (1f - darkA);
+                        cb *= (1f - darkA);
+                        A = darkA + A * (1f - darkA);
                     }
-                    int i = row + x * 4;
-                    if (sumA <= 0.0005f * 9f)
+                    float posFacing = facing > 0f ? facing : 0f;
+                    float rimA = rimBand * (RimMin + (RimMax - RimMin) * (float)Math.Pow(posFacing, 1.2));
+                    if (rimA > 0f)
+                    {
+                        cr = 255f * rimA + cr * (1f - rimA);
+                        cg = 255f * rimA + cg * (1f - rimA);
+                        cb = 255f * rimA + cb * (1f - rimA);
+                        A = rimA + A * (1f - rimA);
+                    }
+                    if (A <= 0.0005f)
                     {
                         pixelBuf[i] = 0;
                         pixelBuf[i + 1] = 0;
@@ -683,10 +611,10 @@ namespace WindowSnap
                         continue;
                     }
                     // premultiplied RGBA (UpdateLayeredWindow AlphaFormat=1)
-                    pixelBuf[i] = (byte)(sumB / 9f + 0.5f);
-                    pixelBuf[i + 1] = (byte)(sumG / 9f + 0.5f);
-                    pixelBuf[i + 2] = (byte)(sumR / 9f + 0.5f);
-                    pixelBuf[i + 3] = (byte)(sumA / 9f * 255f + 0.5f);
+                    pixelBuf[i] = (byte)(cb + 0.5f);
+                    pixelBuf[i + 1] = (byte)(cg + 0.5f);
+                    pixelBuf[i + 2] = (byte)(cr + 0.5f);
+                    pixelBuf[i + 3] = (byte)(A * 255f + 0.5f);
                 }
             }
         }
@@ -727,7 +655,7 @@ namespace WindowSnap
                             float bb = buf[p], gg = buf[p + 1], rr = buf[p + 2];
                             if (inY && x >= oldOx && x < oldOx + SurfaceW)
                             {
-                                // undo our own on-screen droplet so the backdrop stays clean
+                                // undo our own on-screen lens so the cached backdrop stays clean
                                 int oi = ((y - oldOy) * SurfaceW + (x - oldOx)) * 4;
                                 float ea = (pixelBuf[oi + 3] / 255f) * blend;
                                 float den = 1f - ea;
@@ -750,7 +678,6 @@ namespace WindowSnap
                 }
                 finally { bmp.UnlockBits(data); }
             }
-            // two separable box-blur iterations per channel -> smooth frosted glass
             int[] tr = new int[cw * ch];
             BlurChannel(r, tr, cw, ch);
             BlurChannel(g, tr, cw, ch);
@@ -815,7 +742,7 @@ namespace WindowSnap
 
         private void RenderSurface()
         {
-            RenderPixels(currentSep);
+            RenderPixels();
             using (Bitmap bmp = new Bitmap(SurfaceW, SurfaceH, PixelFormat.Format32bppArgb))
             {
                 BitmapData data = bmp.LockBits(new Rectangle(0, 0, SurfaceW, SurfaceH), ImageLockMode.WriteOnly, PixelFormat.Format32bppArgb);
@@ -892,41 +819,31 @@ namespace WindowSnap
             Native.ReleaseDC(IntPtr.Zero, hdc);
         }
 
-        private void OnTick(object sender, EventArgs e)
+        private void OnFade(object sender, EventArgs e)
         {
-            bool alphaChanged = false;
-            if (lastAlpha < TargetAlpha)
+            if (lastAlpha >= TargetAlpha)
             {
-                double t = (DateTime.UtcNow - fadeStart).TotalMilliseconds / FadeMs;
-                if (t >= 1.0) lastAlpha = TargetAlpha;
-                else
-                {
-                    if (t < 0) t = 0;
-                    double ease = 1.0 - (1.0 - t) * (1.0 - t);
-                    lastAlpha = (int)Math.Round(StartAlpha + (TargetAlpha - StartAlpha) * ease);
-                }
-                alphaChanged = true;
+                fadeTimer.Stop();
+                return;
             }
-            bool sepChanged = false;
-            float diff = targetSep - currentSep;
-            if (Math.Abs(diff) > 0.05f)
+            double t = (DateTime.UtcNow - fadeStart).TotalMilliseconds / FadeMs;
+            if (t >= 1.0)
             {
-                currentSep += diff * 0.25f;
-                if (Math.Abs(targetSep - currentSep) < 0.08f) currentSep = targetSep;
-                sepChanged = true;
+                lastAlpha = TargetAlpha;
+                fadeTimer.Stop();
             }
-            if (sepChanged) RenderSurface();
-            if (sepChanged || alphaChanged) Present(lastAlpha);
-            if (lastAlpha >= TargetAlpha && Math.Abs(targetSep - currentSep) <= 0.05f)
-                animTimer.Stop();
+            else
+            {
+                if (t < 0) t = 0;
+                double ease = 1.0 - (1.0 - t) * (1.0 - t);
+                lastAlpha = (int)Math.Round(StartAlpha + (TargetAlpha - StartAlpha) * ease);
+            }
+            Present(lastAlpha);
         }
 
         public void ShowDrops(int targetEdgeX, int draggedEdgeX, int midY, RECT work)
         {
             if (work.Width <= 0 || work.Height <= 0) { HidePreview(); return; }
-            int gap = Math.Abs(draggedEdgeX - targetEdgeX);
-            if (gap > 16) gap = 16;
-            float newSep = gap * SepFactor;
             float cx = (targetEdgeX + draggedEdgeX) * 0.5f;
             int ox = (int)Math.Round(cx) - SurfaceW / 2;
             int oy = midY - SurfaceH / 2;
@@ -938,9 +855,7 @@ namespace WindowSnap
             if (maxOy < work.Top) maxOy = work.Top;
             if (oy < work.Top) oy = work.Top;
             if (oy > maxOy) oy = maxOy;
-            if (Visible && ox == originX && oy == originY && Math.Abs(newSep - targetSep) < 0.01f)
-                return;
-            targetSep = newSep;
+            if (Visible && ox == originX && oy == originY) return;
             CaptureBackdrop(ox, oy, work);
             originX = ox;
             originY = oy;
@@ -949,27 +864,25 @@ namespace WindowSnap
             if (!Visible)
             {
                 lastAlpha = StartAlpha;
-                currentSep = MaxSep;
                 RenderSurface();
                 Show();
                 // stay above other topmost windows (e.g. always-on-top charts/tools)
                 Native.SetWindowPos(Handle, new IntPtr(-1), 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010);
                 Present(lastAlpha);
                 fadeStart = DateTime.UtcNow;
-                if (!animTimer.Enabled) animTimer.Start();
+                if (!fadeTimer.Enabled) fadeTimer.Start();
             }
             else
             {
                 RenderSurface();
                 Present(lastAlpha);
-                if (!animTimer.Enabled && (Math.Abs(targetSep - currentSep) > 0.05f || lastAlpha < TargetAlpha))
-                    animTimer.Start();
+                if (!fadeTimer.Enabled && lastAlpha < TargetAlpha) fadeTimer.Start();
             }
         }
 
         public void HidePreview()
         {
-            if (animTimer.Enabled) animTimer.Stop();
+            if (fadeTimer.Enabled) fadeTimer.Stop();
             if (Visible) Hide();
             ReleaseSurface();
         }
@@ -977,7 +890,7 @@ namespace WindowSnap
         protected override void Dispose(bool disposing)
         {
             ReleaseSurface();
-            if (disposing && animTimer != null) animTimer.Dispose();
+            if (disposing && fadeTimer != null) fadeTimer.Dispose();
             base.Dispose(disposing);
         }
     }

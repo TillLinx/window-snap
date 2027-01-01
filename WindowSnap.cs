@@ -2,7 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
-using System.Drawing.Drawing2D;
+using System.Drawing.Imaging;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -446,19 +446,27 @@ namespace WindowSnap
 
     internal sealed class PreviewForm : Form
     {
-        private readonly System.Windows.Forms.Timer fadeTimer;
+        private readonly System.Windows.Forms.Timer animTimer;
         private DateTime fadeStart;
         private const double FadeMs = 90.0;
         private const int StartAlpha = 30;
         private const int TargetAlpha = 255;
-        private const int BorderInset = 3;
-        private const float BorderRadius = 6f;
+        // metaball droplet hint: two droplets at the contact seam merge as the gap closes
+        private const int SurfaceW = 80;
+        private const int SurfaceH = 104;
+        private const float DropRx = 16f;
+        private const float DropRy = 40f;
+        private const float FieldThreshold = 0.12f;
+        private const float SepFactor = 1.6f;
+        private const float MaxSep = 25.6f;
         private IntPtr memDc = IntPtr.Zero;
         private IntPtr hBitmap = IntPtr.Zero;
-        private IntPtr oldBitmap = IntPtr.Zero;
-        private int surfaceW, surfaceH;
+        private IntPtr stockBitmap = IntPtr.Zero;
         private int originX, originY;
         private int lastAlpha = TargetAlpha;
+        private float targetSep;
+        private float currentSep;
+        private readonly byte[] pixelBuf = new byte[SurfaceW * SurfaceH * 4];
 
         protected override bool ShowWithoutActivation { get { return true; } }
 
@@ -483,68 +491,138 @@ namespace WindowSnap
             StartPosition = FormStartPosition.Manual;
             AutoScaleMode = AutoScaleMode.None;
             SetStyle(ControlStyles.UserPaint | ControlStyles.Opaque | ControlStyles.AllPaintingInWmPaint, true);
-            fadeTimer = new System.Windows.Forms.Timer();
-            fadeTimer.Interval = 16;
-            fadeTimer.Tick += OnFade;
+            animTimer = new System.Windows.Forms.Timer();
+            animTimer.Interval = 16;
+            animTimer.Tick += OnTick;
         }
 
         protected override void OnPaint(PaintEventArgs e) { }
         protected override void OnPaintBackground(PaintEventArgs e) { }
 
-        private static GraphicsPath RoundRect(RectangleF r, float rad)
+        private static float SmoothStep(float x)
         {
-            GraphicsPath p = new GraphicsPath();
-            float d = rad * 2f;
-            if (d > r.Width) d = r.Width;
-            if (d > r.Height) d = r.Height;
-            if (d <= 0) { p.AddRectangle(r); return p; }
-            p.AddArc(r.X, r.Y, d, d, 180, 90);
-            p.AddArc(r.Right - d, r.Y, d, d, 270, 90);
-            p.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90);
-            p.AddArc(r.X, r.Bottom - d, d, d, 90, 90);
-            p.CloseFigure();
-            return p;
+            if (x <= 0f) return 0f;
+            if (x >= 1f) return 1f;
+            return x * x * (3f - 2f * x);
         }
 
-        private void BuildSurface(int w, int h)
+        // sum of two soft elliptical metaball fields; threshold gives an organic merged outline
+        private void RenderPixels(float sep)
         {
-            using (Bitmap bmp = new Bitmap(w, h, System.Drawing.Imaging.PixelFormat.Format32bppArgb))
+            float frac = (float)Math.Sqrt(1.0 - Math.Sqrt(FieldThreshold));
+            float rxK = DropRx / frac;
+            float ryK = DropRy / frac;
+            float cx = SurfaceW * 0.5f;
+            float cy = SurfaceH * 0.5f;
+            float half = sep * 0.5f;
+            const float fgR = 232f, fgG = 245f, fgB = 255f;
+            float th = FieldThreshold;
+            float haloTh = th * 0.35f;
+            float haloRange = th * 0.9f;
+            int stride = SurfaceW * 4;
+            for (int y = 0; y < SurfaceH; y++)
             {
-                using (Graphics g = Graphics.FromImage(bmp))
+                float dy = (y - cy) / ryK;
+                float dy2 = dy * dy;
+                int row = y * stride;
+                if (dy2 >= 1f)
                 {
-                    g.Clear(Color.Transparent);
-                    g.SmoothingMode = SmoothingMode.AntiAlias;
-                    using (GraphicsPath path = RoundRect(new RectangleF(BorderInset, BorderInset, w - BorderInset * 2, h - BorderInset * 2), BorderRadius))
+                    Array.Clear(pixelBuf, row, stride);
+                    continue;
+                }
+                for (int x = 0; x < SurfaceW; x++)
+                {
+                    float field = 0f;
+                    float dx1 = (x - (cx - half)) / rxK;
+                    float q = 1f - dx1 * dx1 - dy2;
+                    if (q > 0f) field += q * q;
+                    float dx2 = (x - (cx + half)) / rxK;
+                    q = 1f - dx2 * dx2 - dy2;
+                    if (q > 0f) field += q * q;
+                    if (field <= haloTh)
                     {
-                        // soft dark halo so the translucent white stroke stays visible on light windows
-                        using (Pen halo = new Pen(Color.FromArgb(80, 0, 0, 0), 4.5f))
-                            g.DrawPath(halo, path);
-                        using (Pen white = new Pen(Color.FromArgb(205, 255, 255, 255), 2f))
-                            g.DrawPath(white, path);
+                        pixelBuf[row + x * 4] = 0;
+                        pixelBuf[row + x * 4 + 1] = 0;
+                        pixelBuf[row + x * 4 + 2] = 0;
+                        pixelBuf[row + x * 4 + 3] = 0;
+                        continue;
+                    }
+                    float c = SmoothStep((field - th) / 0.55f) * 0.80f;
+                    float h = SmoothStep((field - haloTh) / haloRange) * 0.30f;
+                    float outA = c + h * (1f - c);
+                    if (outA <= 0.002f)
+                    {
+                        pixelBuf[row + x * 4] = 0;
+                        pixelBuf[row + x * 4 + 1] = 0;
+                        pixelBuf[row + x * 4 + 2] = 0;
+                        pixelBuf[row + x * 4 + 3] = 0;
+                        continue;
+                    }
+                    float k = c;
+                    int i = row + x * 4;
+                    pixelBuf[i] = (byte)(fgB * k + 0.5f);
+                    pixelBuf[i + 1] = (byte)(fgG * k + 0.5f);
+                    pixelBuf[i + 2] = (byte)(fgR * k + 0.5f);
+                    pixelBuf[i + 3] = (byte)(outA * 255f + 0.5f);
+                }
+            }
+        }
+
+        private void RenderSurface()
+        {
+            RenderPixels(currentSep);
+            using (Bitmap bmp = new Bitmap(SurfaceW, SurfaceH, PixelFormat.Format32bppArgb))
+            {
+                BitmapData data = bmp.LockBits(new Rectangle(0, 0, SurfaceW, SurfaceH), ImageLockMode.WriteOnly, PixelFormat.Format32bppArgb);
+                try
+                {
+                    int rowBytes = SurfaceW * 4;
+                    if (data.Stride == rowBytes)
+                    {
+                        Marshal.Copy(pixelBuf, 0, data.Scan0, pixelBuf.Length);
+                    }
+                    else
+                    {
+                        for (int y = 0; y < SurfaceH; y++)
+                            Marshal.Copy(pixelBuf, y * rowBytes, new IntPtr(data.Scan0.ToInt64() + (long)y * data.Stride), rowBytes);
                     }
                 }
-                hBitmap = bmp.GetHbitmap(Color.FromArgb(0));
+                finally { bmp.UnlockBits(data); }
+                IntPtr newBmp = bmp.GetHbitmap(Color.FromArgb(0));
+                ReplaceBitmap(newBmp);
             }
-            memDc = Native.CreateCompatibleDC(IntPtr.Zero);
-            oldBitmap = Native.SelectObject(memDc, hBitmap);
+        }
+
+        private void ReplaceBitmap(IntPtr newBmp)
+        {
+            if (memDc == IntPtr.Zero)
+            {
+                memDc = Native.CreateCompatibleDC(IntPtr.Zero);
+                stockBitmap = Native.SelectObject(memDc, newBmp);
+            }
+            else
+            {
+                if (stockBitmap != IntPtr.Zero) Native.SelectObject(memDc, stockBitmap);
+                if (hBitmap != IntPtr.Zero) Native.DeleteObject(hBitmap);
+                Native.SelectObject(memDc, newBmp);
+            }
+            hBitmap = newBmp;
         }
 
         private void ReleaseSurface()
         {
             if (memDc != IntPtr.Zero)
             {
-                if (oldBitmap != IntPtr.Zero) Native.SelectObject(memDc, oldBitmap);
+                if (stockBitmap != IntPtr.Zero) Native.SelectObject(memDc, stockBitmap);
                 Native.DeleteDC(memDc);
                 memDc = IntPtr.Zero;
             }
-            oldBitmap = IntPtr.Zero;
+            stockBitmap = IntPtr.Zero;
             if (hBitmap != IntPtr.Zero)
             {
                 Native.DeleteObject(hBitmap);
                 hBitmap = IntPtr.Zero;
             }
-            surfaceW = 0;
-            surfaceH = 0;
         }
 
         private void Present(int alpha)
@@ -552,8 +630,8 @@ namespace WindowSnap
             if (memDc == IntPtr.Zero) return;
             IntPtr hdc = Native.GetDC(IntPtr.Zero);
             Native.SIZE size;
-            size.cx = surfaceW;
-            size.cy = surfaceH;
+            size.cx = SurfaceW;
+            size.cy = SurfaceH;
             POINT dst;
             dst.X = originX;
             dst.Y = originY;
@@ -569,56 +647,79 @@ namespace WindowSnap
             Native.ReleaseDC(IntPtr.Zero, hdc);
         }
 
-        private void OnFade(object sender, EventArgs e)
+        private void OnTick(object sender, EventArgs e)
         {
-            double t = (DateTime.UtcNow - fadeStart).TotalMilliseconds / FadeMs;
-            if (t >= 1.0)
+            bool alphaChanged = false;
+            if (lastAlpha < TargetAlpha)
             {
-                lastAlpha = TargetAlpha;
-                Present(lastAlpha);
-                fadeTimer.Stop();
-                return;
+                double t = (DateTime.UtcNow - fadeStart).TotalMilliseconds / FadeMs;
+                if (t >= 1.0) lastAlpha = TargetAlpha;
+                else
+                {
+                    if (t < 0) t = 0;
+                    double ease = 1.0 - (1.0 - t) * (1.0 - t);
+                    lastAlpha = (int)Math.Round(StartAlpha + (TargetAlpha - StartAlpha) * ease);
+                }
+                alphaChanged = true;
             }
-            if (t < 0) t = 0;
-            double ease = 1.0 - (1.0 - t) * (1.0 - t);
-            lastAlpha = (int)Math.Round(StartAlpha + (TargetAlpha - StartAlpha) * ease);
-            Present(lastAlpha);
+            bool sepChanged = false;
+            float diff = targetSep - currentSep;
+            if (Math.Abs(diff) > 0.05f)
+            {
+                currentSep += diff * 0.25f;
+                if (Math.Abs(targetSep - currentSep) < 0.08f) currentSep = targetSep;
+                sepChanged = true;
+            }
+            if (sepChanged) RenderSurface();
+            if (sepChanged || alphaChanged) Present(lastAlpha);
+            if (lastAlpha >= TargetAlpha && Math.Abs(targetSep - currentSep) <= 0.05f)
+                animTimer.Stop();
         }
 
-        public void ShowHint(RECT targetRect)
+        public void ShowDrops(int targetEdgeX, int draggedEdgeX, int midY, RECT work)
         {
-            if (targetRect.Width <= 0 || targetRect.Height <= 0) { HidePreview(); return; }
-            int x = targetRect.Left, y = targetRect.Top, w = targetRect.Width, h = targetRect.Height;
-            originX = x;
-            originY = y;
-            if (w != surfaceW || h != surfaceH || memDc == IntPtr.Zero)
-            {
-                ReleaseSurface();
-                BuildSurface(w, h);
-                surfaceW = w;
-                surfaceH = h;
-            }
-            Rectangle want = new Rectangle(x, y, w, h);
+            if (work.Width <= 0 || work.Height <= 0) { HidePreview(); return; }
+            int gap = Math.Abs(draggedEdgeX - targetEdgeX);
+            if (gap > 16) gap = 16;
+            targetSep = gap * SepFactor;
+            float cx = (targetEdgeX + draggedEdgeX) * 0.5f;
+            int ox = (int)Math.Round(cx) - SurfaceW / 2;
+            int oy = midY - SurfaceH / 2;
+            int maxOx = work.Right - SurfaceW;
+            if (maxOx < work.Left) maxOx = work.Left;
+            if (ox < work.Left) ox = work.Left;
+            if (ox > maxOx) ox = maxOx;
+            int maxOy = work.Bottom - SurfaceH;
+            if (maxOy < work.Top) maxOy = work.Top;
+            if (oy < work.Top) oy = work.Top;
+            if (oy > maxOy) oy = maxOy;
+            originX = ox;
+            originY = oy;
+            Rectangle want = new Rectangle(ox, oy, SurfaceW, SurfaceH);
             if (Bounds != want) Bounds = want;
             if (!Visible)
             {
                 lastAlpha = StartAlpha;
+                currentSep = MaxSep;
+                RenderSurface();
                 Show();
                 // stay above other topmost windows (e.g. always-on-top charts/tools)
                 Native.SetWindowPos(Handle, new IntPtr(-1), 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010);
                 Present(lastAlpha);
                 fadeStart = DateTime.UtcNow;
-                if (!fadeTimer.Enabled) fadeTimer.Start();
+                if (!animTimer.Enabled) animTimer.Start();
             }
             else
             {
                 Present(lastAlpha);
+                if (!animTimer.Enabled && Math.Abs(targetSep - currentSep) > 0.05f)
+                    animTimer.Start();
             }
         }
 
         public void HidePreview()
         {
-            if (fadeTimer.Enabled) fadeTimer.Stop();
+            if (animTimer.Enabled) animTimer.Stop();
             if (Visible) Hide();
             ReleaseSurface();
         }
@@ -626,7 +727,7 @@ namespace WindowSnap
         protected override void Dispose(bool disposing)
         {
             ReleaseSurface();
-            if (disposing && fadeTimer != null) fadeTimer.Dispose();
+            if (disposing && animTimer != null) animTimer.Dispose();
             base.Dispose(disposing);
         }
     }
@@ -960,7 +1061,8 @@ namespace WindowSnap
                 if (dragResized)
                 {
                     if (pair != null && pair.Contains(dragHwnd)) LiveAdjust(dragHwnd, r);
-                    else preview.HidePreview();
+                    else if (!dragMoved) preview.HidePreview();
+                    else UpdatePreview(dragHwnd, r);
                 }
                 else if (dragMoved)
                 {
@@ -1146,12 +1248,6 @@ namespace WindowSnap
             RECT work = WorkArea(cand);
             Log("drop snap: cand=0x" + cand.ToString("X") + " draggedLeft=" + draggedLeft);
             SnapTwo(h, r, cand, cr, work, draggedLeft, FinalDraggedWidth(r));
-        }
-
-        private int PreviewDraggedWidth(RECT current)
-        {
-            if (!dragStartedMax && dragStartVisW > 0) return dragStartVisW;
-            return current.Width;
         }
 
         private int FinalDraggedWidth(RECT current)
@@ -1674,7 +1770,7 @@ namespace WindowSnap
                 {
                     if (gen != previewGen) return;
                     previewPending = false;
-                    if (paused || !dragActive || dragHwnd == IntPtr.Zero || dragResized) return;
+                    if (paused || !dragActive || dragHwnd == IntPtr.Zero || (dragResized && !dragMoved)) return;
                     RECT fr;
                     if (!Native.GetWindowRect(dragHwnd, out fr)) return;
                     if (RectNear(fr, dragStartRect, 0)) return;
@@ -1697,9 +1793,13 @@ namespace WindowSnap
             if (cand == IntPtr.Zero) { preview.HidePreview(); return; }
             RECT work = WorkArea(cand);
             bool targetFull = IsFullOrMax(cand, cr);
-            RECT lr, rr;
-            PairLayout(work, draggedLeft, targetFull, cr.Width, PreviewDraggedWidth(r), out lr, out rr);
-            preview.ShowHint(draggedLeft ? lr : rr);
+            int targetEdge = draggedLeft ? cr.Left : cr.Right;
+            int draggedEdge = targetFull
+                ? (draggedLeft ? r.Left : r.Right)
+                : (draggedLeft ? r.Right : r.Left);
+            int ovTop = Math.Max(r.Top, cr.Top);
+            int ovBot = Math.Min(r.Bottom, cr.Bottom);
+            preview.ShowDrops(targetEdge, draggedEdge, (ovTop + ovBot) / 2, work);
         }
 
         // ---------- window helpers ----------

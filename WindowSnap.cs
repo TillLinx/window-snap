@@ -462,19 +462,15 @@ namespace WindowSnap
         private const int BackdropMargin = 12;
         private const int BlurRadius = 5;
         private const float LensMag = 1.10f;
-        private const float GlassAlpha = 0.60f;
-        private const float Milk = 0.55f;
-        private const float Brighten = 26f;
-        private const float TintR = 0.96f;
-        private const float TintG = 0.985f;
-        private const float TintB = 1.02f;
-        private const float Sheen = 0.35f;
-        private const float RimMin = 0.50f;
-        private const float RimMax = 1.00f;
-        private const float RimWidth = 0.65f;
-        private const float DarkMin = 0.12f;
-        private const float DarkMax = 0.30f;
-        private const float HaloAlpha = 0.15f;
+        private const float GlassAlpha = 0.88f;
+        private const float Milk = 0.06f;
+        private const float Brighten = 2f;
+        private const float RimMin = 0.28f;
+        private const float RimMax = 0.95f;
+        private const float RimWidth = 0.52f;
+        private const float DarkMin = 0.07f;
+        private const float DarkMax = 0.16f;
+        private const float HaloAlpha = 0.12f;
         private IntPtr memDc = IntPtr.Zero;
         private IntPtr hBitmap = IntPtr.Zero;
         private IntPtr stockBitmap = IntPtr.Zero;
@@ -595,9 +591,9 @@ namespace WindowSnap
                     bR = bR * 0.90f + lum * 0.10f;
                     bG = bG * 0.90f + lum * 0.10f;
                     bB = bB * 0.90f + lum * 0.10f;
-                    float glR = (bR * (1f - Milk) + 255f * Milk + Brighten) * TintR;
-                    float glG = (bG * (1f - Milk) + 255f * Milk + Brighten) * TintG;
-                    float glB = (bB * (1f - Milk) + 255f * Milk + Brighten) * TintB;
+                    float glR = bR * (1f - Milk) + 255f * Milk + Brighten;
+                    float glG = bG * (1f - Milk) + 255f * Milk + Brighten;
+                    float glB = bB * (1f - Milk) + 255f * Milk + Brighten;
                     if (glR > 255f) glR = 255f;
                     if (glG > 255f) glG = 255f;
                     if (glB > 255f) glB = 255f;
@@ -606,16 +602,6 @@ namespace WindowSnap
                     float cr = glR * glassA;
                     float cg = glG * glassA;
                     float cb = glB * glassA;
-                    // bright sheen: base lift over the whole lens + stronger highlight near the top
-                    float topK = SmoothStep(1f - py / (SurfaceH * 0.25f));
-                    float sheen = Sheen * s * (0.25f + 0.75f * topK);
-                    if (sheen > 0f)
-                    {
-                        cr = 255f * sheen + cr * (1f - sheen);
-                        cg = 255f * sheen + cg * (1f - sheen);
-                        cb = 255f * sheen + cb * (1f - sheen);
-                        A = sheen + A * (1f - sheen);
-                    }
                     float inner = SmoothStep((f - th) / RimWidth);
                     float rimBand = s - inner;
                     if (rimBand < 0f) rimBand = 0f;

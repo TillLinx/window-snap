@@ -967,9 +967,6 @@ namespace WindowSnap
         private readonly bool debug;
         private StreamWriter logWriter;
 
-        private NotifyIcon tray;
-        private ToolStripMenuItem pauseItem;
-        private ToolStripMenuItem autoStartItem;
         private PreviewForm preview;
         private SmoothFollower follower;
         private SnapAnimator animator;
@@ -991,7 +988,6 @@ namespace WindowSnap
         private int lastPvY = int.MinValue;
         private RECT lastPvRect;
 
-        private bool paused;
         private PairInfo pair;
 
         // live drag state
@@ -1050,7 +1046,6 @@ namespace WindowSnap
             follower = new SmoothFollower();
             animator = new SnapAnimator();
             if (debug) SnapAnimator.Trace = delegate(string s) { Log(s); };
-            CreateTray();
             taskTimer = new System.Windows.Forms.Timer();
             taskTimer.Interval = 25;
             taskTimer.Tick += OnTasks;
@@ -1080,113 +1075,6 @@ namespace WindowSnap
                 Native.UnhookWinEvent(hookLoc);
                 hookLoc = IntPtr.Zero;
             }
-        }
-
-        // ---------- tray / lifecycle ----------
-
-        private void CreateTray()
-        {
-            tray = new NotifyIcon();
-            tray.Icon = MakeIcon();
-            tray.Text = "WindowSnap";
-            ContextMenuStrip menu = new ContextMenuStrip();
-            pauseItem = new ToolStripMenuItem("暂停联动");
-            pauseItem.Click += delegate { TogglePause(); };
-            ToolStripMenuItem unlink = new ToolStripMenuItem("解除当前联动");
-            unlink.Click += delegate { Dissolve("manual"); preview.HidePreview(); };
-            autoStartItem = new ToolStripMenuItem("开机自动启动");
-            autoStartItem.Checked = IsAutoStartEnabled();
-            autoStartItem.Click += delegate { ToggleAutoStart(); };
-            ToolStripMenuItem exit = new ToolStripMenuItem("退出");
-            exit.Click += delegate { CleanupAndExit(); };
-            menu.Items.Add(pauseItem);
-            menu.Items.Add(unlink);
-            menu.Items.Add(new ToolStripSeparator());
-            menu.Items.Add(autoStartItem);
-            menu.Items.Add(new ToolStripSeparator());
-            menu.Items.Add(exit);
-            tray.ContextMenuStrip = menu;
-            tray.Visible = true;
-        }
-
-        private static bool IsAutoStartEnabled()
-        {
-            return AutoStartUtil.IsEnabled();
-        }
-
-        private static bool SetAutoStart(bool on)
-        {
-            return AutoStartUtil.SetEnabled(on);
-        }
-
-        private void ToggleAutoStart()
-        {
-            bool want = !autoStartItem.Checked;
-            bool ok = SetAutoStart(want);
-            autoStartItem.Checked = IsAutoStartEnabled();
-            Log("autostart want=" + want + " ok=" + ok + " now=" + autoStartItem.Checked);
-        }
-
-        private static Icon MakeIcon()
-        {
-            try
-            {
-                Bitmap bmp = new Bitmap(32, 32);
-                using (Graphics g = Graphics.FromImage(bmp))
-                {
-                    g.Clear(Color.Transparent);
-                    using (SolidBrush left = new SolidBrush(Color.FromArgb(0, 120, 215)))
-                    using (SolidBrush right = new SolidBrush(Color.FromArgb(240, 240, 240)))
-                    using (Pen border = new Pen(Color.FromArgb(60, 60, 60), 1f))
-                    {
-                        g.FillRectangle(left, 2, 3, 13, 26);
-                        g.FillRectangle(right, 17, 3, 13, 26);
-                        g.DrawRectangle(border, 2, 3, 13, 26);
-                        g.DrawRectangle(border, 17, 3, 13, 26);
-                    }
-                }
-                return Icon.FromHandle(bmp.GetHicon());
-            }
-            catch { return SystemIcons.Application; }
-        }
-
-        private void TogglePause()
-        {
-            paused = !paused;
-            pauseItem.Text = paused ? "恢复联动" : "暂停联动";
-            if (paused)
-            {
-                preview.HidePreview();
-                follower.Cancel();
-                if (animator.IsActive)
-                {
-                    animator.FinishNow();
-                    animWatch.Stop();
-                    animPair = null;
-                }
-            }
-            Log("paused=" + paused);
-        }
-
-        private void CleanupAndExit()
-        {
-            try
-            {
-                if (animWatch != null) animWatch.Stop();
-                if (animator != null) animator.AbortJob();
-                if (follower != null) follower.Cancel();
-                if (hookMove != IntPtr.Zero) Native.UnhookWinEvent(hookMove);
-                if (hookLoc != IntPtr.Zero) Native.UnhookWinEvent(hookLoc);
-                hookMove = IntPtr.Zero; hookLoc = IntPtr.Zero;
-                if (pollTimer != null) pollTimer.Stop();
-                if (taskTimer != null) taskTimer.Stop();
-                preview.HidePreview();
-                preview.Dispose();
-                if (tray != null) { tray.Visible = false; tray.Dispose(); }
-                if (logWriter != null) { logWriter.Flush(); logWriter.Dispose(); logWriter = null; }
-            }
-            catch { }
-            ExitThread();
         }
 
         private void Log(string msg)
@@ -1259,7 +1147,7 @@ namespace WindowSnap
         {
             try
             {
-                if (paused || !dragActive) return;
+                if (!dragActive) return;
                 if (hwnd != dragHwnd || idObject != 0 || idChild != 0) return;
                 RECT r;
                 if (!Native.GetWindowRect(dragHwnd, out r)) return;
@@ -1287,7 +1175,7 @@ namespace WindowSnap
 
         private void BeginDrag(IntPtr h)
         {
-            if (paused || h == IntPtr.Zero) return;
+            if (h == IntPtr.Zero) return;
             uint pid;
             Native.GetWindowThreadProcessId(h, out pid);
             if (pid == myPid) return;
@@ -1390,7 +1278,6 @@ namespace WindowSnap
 
         private void FinalizeDrag()
         {
-            if (paused) return;
             IntPtr h = finHwnd;
             uint pid = finPid;
             if (!AliveWindow(h, pid)) return;
@@ -1927,7 +1814,7 @@ namespace WindowSnap
         private void ValidatePair()
         {
             PairInfo p = pair;
-            if (p == null || paused || dragActive) return;
+            if (p == null || dragActive) return;
             if (DateTime.UtcNow < p.BusyUntil) return;
             if (!AliveWindow(p.A, p.PidA) || !AliveWindow(p.B, p.PidB)) { Dissolve("closed"); return; }
             if (Native.IsIconic(p.A) || Native.IsIconic(p.B)) { Dissolve("minimized"); return; }
@@ -2008,7 +1895,7 @@ namespace WindowSnap
                 {
                     if (gen != previewGen) return;
                     previewPending = false;
-                    if (paused || !dragActive || dragHwnd == IntPtr.Zero || (dragResized && !dragMoved)) return;
+                    if (!dragActive || dragHwnd == IntPtr.Zero || (dragResized && !dragMoved)) return;
                     RECT fr;
                     if (!Native.GetWindowRect(dragHwnd, out fr)) return;
                     if (RectNear(fr, dragStartRect, 0)) return;
@@ -2283,60 +2170,11 @@ namespace WindowSnap
     internal static class AutoStartUtil
     {
         private const string RunKeyPath = @"Software\Microsoft\Windows\CurrentVersion\Run";
-        private const string ApprovedKeyPath = @"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
         private const string RunValueName = "WindowSnap";
 
         public static string ExePathQuoted()
         {
             return "\"" + Path.GetFullPath(Application.ExecutablePath) + "\"";
-        }
-
-        public static bool IsEnabled()
-        {
-            try
-            {
-                using (RegistryKey k = Registry.CurrentUser.OpenSubKey(RunKeyPath, false))
-                {
-                    if (k == null) return false;
-                    object v = k.GetValue(RunValueName);
-                    if (v == null) return false;
-                    string s = v.ToString().Trim();
-                    if (s.Length == 0) return false;
-                    using (RegistryKey ap = Registry.CurrentUser.OpenSubKey(ApprovedKeyPath, false))
-                    {
-                        if (ap != null)
-                        {
-                            byte[] arr = ap.GetValue(RunValueName) as byte[];
-                            if (arr != null && arr.Length > 0 && (arr[0] & 1) != 0) return false;
-                        }
-                    }
-                    return s.IndexOf(Path.GetFullPath(Application.ExecutablePath), StringComparison.OrdinalIgnoreCase) >= 0;
-                }
-            }
-            catch { return false; }
-        }
-
-        public static bool SetEnabled(bool on)
-        {
-            try
-            {
-                using (RegistryKey k = Registry.CurrentUser.CreateSubKey(RunKeyPath))
-                {
-                    if (k == null) return false;
-                    if (on) k.SetValue(RunValueName, ExePathQuoted(), RegistryValueKind.String);
-                    else k.DeleteValue(RunValueName, false);
-                }
-                if (on)
-                {
-                    // clear a Task Manager "disabled" mark so the enabled entry actually starts
-                    using (RegistryKey ap = Registry.CurrentUser.OpenSubKey(ApprovedKeyPath, true))
-                    {
-                        if (ap != null) ap.DeleteValue(RunValueName, false);
-                    }
-                }
-                return true;
-            }
-            catch { return false; }
         }
 
         public static void Heal()
